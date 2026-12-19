@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <regex>
 #include <sstream>
 
 namespace ltap {
@@ -176,7 +177,35 @@ RouteResult QueryRouter::route(const std::string& sql,
 
   res.decision = RouteDecision::kRouteToOlap;
   res.reason = FallbackReason::kNone;
+  res.normalized_sql = rewrite_sqlite_semantics(trimmed, !cfg_.allow_like_ascii);
   return res;
+}
+
+std::string rewrite_sqlite_semantics(const std::string& sql, bool case_sensitive_like) {
+  std::string out = sql;
+
+  // 1. SQLite SUBSTR -> SUBSTRING
+  out = std::regex_replace(out, std::regex(R"(\bSUBSTR\s*\()", std::regex::icase), "SUBSTRING(");
+
+  // 2. SQLite ASCII case-insensitive LIKE -> ILIKE (fuzzer bug #3)
+  if (!case_sensitive_like) {
+    out = std::regex_replace(out, std::regex(R"(\bLIKE\b)", std::regex::icase), "ILIKE");
+  }
+
+  // 3. SQLite division-by-zero -> NULL via NULLIF(denom, 0) for parenthesized denominators (fuzzer bug #4)
+  out = std::regex_replace(out, std::regex(R"(/\s*(\([^()]+\)))"), "/ NULLIF($1, 0)");
+
+  // 4. SQLite NULL sort order: ASC -> ASC NULLS FIRST, DESC -> DESC NULLS LAST (fuzzer bugs #1 & #2)
+  out = std::regex_replace(
+      out,
+      std::regex(R"(\bASC\b(?!\s+NULLS))", std::regex::icase),
+      "ASC NULLS FIRST");
+  out = std::regex_replace(
+      out,
+      std::regex(R"(\bDESC\b(?!\s+NULLS))", std::regex::icase),
+      "DESC NULLS LAST");
+
+  return out;
 }
 
 }  // namespace ltap

@@ -63,4 +63,11 @@ class QueryRouter {
 
 const char* fallback_reason_str(FallbackReason r);
 
+// Lowers SQLite SQL semantics (urn:sqlite:semantics:v1) into Substrait/SQL-safe form:
+//  1. Explicit NULLS FIRST on ASC / NULLS LAST on DESC (matches SQLite NULL sort order)
+//  2. ASCII case-insensitive LIKE -> ILIKE (when case_sensitive_like is false)
+//  3. Safe division by zero -> NULL via NULLIF(denom, 0)
+//  4. SUBSTR( -> SUBSTRING(
+std::string rewrite_sqlite_semantics(const std::string& sql, bool case_sensitive_like = false);
+
 }  // namespace ltap

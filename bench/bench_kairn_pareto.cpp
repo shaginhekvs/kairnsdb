@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
            "SELECT COUNT(*) FROM items WHERE nonexistent_col = 1",
            "SELECT SUM(nonexistent_col) FROM items",
            "SELECT grp FROM items",
-           "SELECT COUNT(*) FROM items, items",
+           "SELECT COUNT(*) FROM items a, items b WHERE a.id = 1 AND b.id = 1",
        }) {
     auto ex = conn.prepare(extra_sql);
     while (ex->step() == SQLITE_ROW) {}

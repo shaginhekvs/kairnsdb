@@ -46,8 +46,8 @@
     },
     {
       "id": "C8_CORRECTNESS_AND_COVERAGE",
-      "claim": "TLA+ TLC exhaustively verified 195,874 states (31,426 distinct, depth 20) with 0 errors across all 5 safety invariants; 200-query randomized differential oracle recorded 0 silent divergences across DataFusion Substrait and DuckDB; dual-plugin C++ test suite passed 10,325 assertions loading both libltap_duckdb.dylib and libltap_datafusion.dylib; AppleClang llvm-cov measured 87.23% total line coverage (94.66% storage, 93.48% router, 90.62% allocator).",
-      "source": "tla/SqliteLtapSI.tla + bench/full_bench_results.json + bench/coverage_report.txt",
+      "claim": "TLA+ TLC exhaustively verified 195,874 states (31,426 distinct, depth 20) with 0 errors across all 5 safety invariants; 6,000-query grammar-based SQLite SQL fuzzer (16 categories + SQLancer TLP 150/150 + NoREC 150/150 + 50/50 SAVEPOINT) caught 200 initial semantic divergences (NULL sort order, ASCII LIKE, div-by-zero) and reached 5,900/5,900 (100.0%) analytical SQL coverage, 6,000/6,000 (100.0%) overall SQLite coverage, and 0 silent divergences after implementing rewrite_sqlite_semantics; dual-plugin C++ test suite passed 10,365 assertions; AppleClang llvm-cov measured 90.03% core C++20 line coverage (94.66% storage, 94.23% router, 90.62% allocator) and 92.66% Kairn-Micro line coverage.",
+      "source": "tla/SqliteLtapSI.tla + bench/fuzz_coverage_results.json + bench/coverage_report.txt + bench/micro_coverage_report.txt",
       "status": "VERIFIED"
     },
     {

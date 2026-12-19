@@ -1,0 +1,127 @@
+{
+  "elapsed_s": 9.09,
+  "total_queries_fuzzed": 6000,
+  "analytical_queries_total": 5900,
+  "analytical_olap_passed": 5900,
+  "analytical_sql_coverage_pct": 100.0,
+  "overall_sqlite_passed": 6000,
+  "overall_sqlite_coverage_pct": 100.0,
+  "silent_divergences": 0,
+  "sqlancer_tlp_passed": "150/150",
+  "sqlancer_norec_passed": "150/150",
+  "savepoint_interleaving_passed": "50/50",
+  "per_category": {
+    "01_spjga": {
+      "total": 800,
+      "olap_passed": 800,
+      "hybrid_passed": 800,
+      "divergences": 0,
+      "errors": []
+    },
+    "02_groupby_having_limit": {
+      "total": 450,
+      "olap_passed": 450,
+      "hybrid_passed": 450,
+      "divergences": 0,
+      "errors": []
+    },
+    "03_multiway_joins": {
+      "total": 600,
+      "olap_passed": 600,
+      "hybrid_passed": 600,
+      "divergences": 0,
+      "errors": []
+    },
+    "04_semi_anti_joins": {
+      "total": 450,
+      "olap_passed": 450,
+      "hybrid_passed": 450,
+      "divergences": 0,
+      "errors": []
+    },
+    "05_ctes": {
+      "total": 400,
+      "olap_passed": 400,
+      "hybrid_passed": 400,
+      "divergences": 0,
+      "errors": []
+    },
+    "06_window_functions": {
+      "total": 400,
+      "olap_passed": 400,
+      "hybrid_passed": 400,
+      "divergences": 0,
+      "errors": []
+    },
+    "07_count_distinct": {
+      "total": 300,
+      "olap_passed": 300,
+      "hybrid_passed": 300,
+      "divergences": 0,
+      "errors": []
+    },
+    "08_case_coalesce_null": {
+      "total": 400,
+      "olap_passed": 400,
+      "hybrid_passed": 400,
+      "divergences": 0,
+      "errors": []
+    },
+    "09_set_operations": {
+      "total": 300,
+      "olap_passed": 300,
+      "hybrid_passed": 300,
+      "divergences": 0,
+      "errors": []
+    },
+    "10_cast_math": {
+      "total": 300,
+      "olap_passed": 300,
+      "hybrid_passed": 300,
+      "divergences": 0,
+      "errors": []
+    },
+    "11_string_like": {
+      "total": 300,
+      "olap_passed": 300,
+      "hybrid_passed": 300,
+      "divergences": 0,
+      "errors": []
+    },
+    "12_sqlancer_tlp": {
+      "total": 450,
+      "olap_passed": 450,
+      "hybrid_passed": 450,
+      "divergences": 0,
+      "errors": []
+    },
+    "13_sqlancer_norec": {
+      "total": 300,
+      "olap_passed": 300,
+      "hybrid_passed": 300,
+      "divergences": 0,
+      "errors": []
+    },
+    "14_scalar_subquery": {
+      "total": 150,
+      "olap_passed": 150,
+      "hybrid_passed": 150,
+      "divergences": 0,
+      "errors": []
+    },
+    "15_sqlite_fail_closed": {
+      "total": 100,
+      "olap_passed": 0,
+      "hybrid_passed": 100,
+      "divergences": 0,
+      "errors": []
+    },
+    "16_sqlite_semantic_landmines": {
+      "total": 300,
+      "olap_passed": 300,
+      "hybrid_passed": 300,
+      "divergences": 0,
+      "errors": []
+    }
+  }
+}

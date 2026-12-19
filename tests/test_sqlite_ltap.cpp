@@ -337,6 +337,43 @@ void test_end_to_end_plugin_swap(const std::string& plugin_path, const std::stri
   CHECK(store->current_manifest()->tables.empty());
   CHECK(conn.checkpoint_bounded() == SQLITE_OK);
 
+  // Fuzzer Regression Tests: SQLite semantic lowering (NULLS FIRST/LAST, ASCII LIKE->ILIKE, div/0, SUBSTR)
+  {
+    std::string r_asc = rewrite_sqlite_semantics("SELECT k FROM t ORDER BY v ASC, k ASC");
+    CHECK(r_asc.find("ASC NULLS FIRST") != std::string::npos);
+    std::string r_desc = rewrite_sqlite_semantics("SELECT k FROM t ORDER BY v DESC");
+    CHECK(r_desc.find("DESC NULLS LAST") != std::string::npos);
+    std::string r_like = rewrite_sqlite_semantics("SELECT * FROM t WHERE s LIKE 'auto%'", false);
+    CHECK(r_like.find("ILIKE") != std::string::npos);
+    std::string r_like_cs = rewrite_sqlite_semantics("SELECT * FROM t WHERE s LIKE 'auto%'", true);
+    CHECK(r_like_cs.find("ILIKE") == std::string::npos);
+    std::string r_div = rewrite_sqlite_semantics("SELECT a / (b - b) FROM t");
+    CHECK(r_div.find("NULLIF((b - b), 0)") != std::string::npos);
+    std::string r_sub = rewrite_sqlite_semantics("SELECT SUBSTR(s, 1, 3) FROM t");
+    CHECK(r_sub.find("SUBSTRING(") != std::string::npos);
+  }
+
+  // Exercise LtapConnection savepoint exec interception, bind_double/bind_null, column_count, and interrupt
+  CHECK(conn.exec("BEGIN;") == SQLITE_OK);
+  CHECK(conn.exec("SAVEPOINT sp_a;") == SQLITE_OK);
+  CHECK(conn.exec("INSERT INTO sales VALUES (9001, 'Z', 1.25);") == SQLITE_OK);
+  CHECK(conn.exec("ROLLBACK TO sp_a;") == SQLITE_OK);
+  CHECK(conn.exec("RELEASE sp_a;") == SQLITE_OK);
+  CHECK(conn.exec("COMMIT;") == SQLITE_OK);
+  {
+    auto bst = conn.prepare("SELECT id, amt FROM sales WHERE amt > ? AND grp IS NOT ?");
+    CHECK(!bst->routed_to_olap());
+    CHECK(bst->bind_double(1, 100.0) == SQLITE_OK);
+    CHECK(bst->bind_null(2) == SQLITE_OK);
+    CHECK(bst->column_count() == 2);
+    CHECK(bst->step() == SQLITE_ROW);
+    CHECK(bst->column_type(0) == SQLITE_INTEGER);
+    CHECK(bst->column_int64(0) >= 0);
+    CHECK(bst->column_double(1) > 100.0);
+    bst->reset();
+  }
+  conn.interrupt();
+
   conn.close();
   std::filesystem::remove(db_path);
   std::filesystem::remove(db_path + "-wal");

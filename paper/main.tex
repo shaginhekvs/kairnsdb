@@ -169,8 +169,8 @@ Figure~\ref{fig:hw}a reports a critical, candid hardware finding on Apple M1 Pro
 \subsection{Formal Verification, Dual-Plugin ABI \& Code Coverage}
 \begin{itemize}
   \item \textbf{TLA+ Model Checking}: TLC exhaustively explored \textbf{195,874 states} (\textbf{31,426 distinct states}, depth 20) in 2\,s with \textbf{0 invariant violations} across all five safety invariants.
-  \item \textbf{Differential Oracle Fuzzing}: Across \textbf{200 randomized SPJGA queries} comparing Stock SQLite against DataFusion Substrait and DuckDB, both engines matched 200/200 with \textbf{0 silent divergences}.
-  \item \textbf{Live Cross-Language Plugin Swap \& Coverage}: Our C++20 test harness dynamically loaded and verified both \texttt{libltap\_duckdb.dylib} (C++) and \texttt{libltap\_datafusion.dylib} (Rust Substrait) behind \texttt{OlapEngineVTable} (\textbf{10,325 passing assertions}, including savepoint rollbacks, MVCC \texttt{UPDATE}/\texttt{DELETE} compaction, bind-type-drift fallback, mid-flight mixed-type poisoning, and \texttt{VACUUM} invalidation). AppleClang \texttt{llvm-cov} measured \textbf{87.23\%} total line coverage across 1,503 lines (\textbf{94.66\%} storage, \textbf{93.48\%} router, \textbf{91.30\%} storage headers, \textbf{90.62\%} allocator).
+  \item \textbf{Grammar-Based SQLite Fuzzer \& SQLancer Oracles}: We built a 6,000-query SQLite SQL fuzzer (\texttt{tests/fuzz/sqlite\_fuzzer.py}) spanning 16 grammar categories plus SQLancer \emph{Ternary Logic Partitioning (TLP)} and \emph{Non-Optimizing Reference Engine Construction (NoREC)} \citep{rigger2020sqlancer} oracles. An initial sweep uncovered \textbf{200 real silent divergences} across four SQLite-specific semantic landmines: \texttt{NULLS FIRST} on \texttt{ASC} and \texttt{NULLS LAST} on \texttt{DESC} sort order, ASCII case-insensitive \texttt{LIKE}, and division-by-zero returning \texttt{NULL}. After adding deterministic SQLite semantic lowering (\texttt{rewrite\_sqlite\_semantics}) in our C++ compiler, \textsc{Kairn} achieved \textbf{5,900/5,900 (100.0\%)} analytical SQL coverage natively on Plane~2, \textbf{6,000/6,000 (100.0\%)} overall SQLite SQL coverage (including 100/100 fail-closed constructs), \textbf{150/150} TLP, \textbf{150/150} NoREC, \textbf{50/50} \texttt{SAVEPOINT} interleavings, and \textbf{0 silent divergences}.
+  \item \textbf{Live Cross-Language Plugin Swap \& Coverage}: Our C++20 test harness dynamically loaded and verified both \texttt{libltap\_duckdb.dylib} (C++) and \texttt{libltap\_datafusion.dylib} (Rust Substrait) behind \texttt{OlapEngineVTable} (\textbf{10,365 passing assertions}, including all four fuzzer-discovered semantic lowering regressions, savepoint rollbacks, MVCC \texttt{UPDATE}/\texttt{DELETE} compaction, bind-type-drift fallback, mid-flight mixed-type poisoning, and \texttt{VACUUM} invalidation). AppleClang \texttt{llvm-cov} measured \textbf{90.03\%} total line coverage across 1,524 core C++20 lines (\textbf{94.66\%} storage, \textbf{94.23\%} router, \textbf{91.30\%} storage headers, \textbf{90.62\%} allocator) and \textbf{92.66\%} line coverage on \texttt{Kairn-Micro}.
 \end{itemize}
 
 \subsection{Embedded \& Raspberry Pi Pareto Tradeoff: Binary Size, Memory \& Acceleration}
@@ -245,13 +245,14 @@ All source code, TLA+ models, benchmark harnesses, raw JSON measurements, and fi
 \textbf{Module} & \textbf{Lines} & \textbf{Line Cover} & \textbf{Functions} & \textbf{Func Cover} \\
 \midrule
 \texttt{src/storage/ltap\_storage.cpp} & 580 & \textbf{94.66\%} & 33 & 96.97\% \\
-\texttt{src/compiler/ltap\_router.cpp} & 138 & \textbf{93.48\%} & 7 & 100.00\% \\
+\texttt{src/compiler/ltap\_router.cpp} & 156 & \textbf{94.23\%} & 8 & 100.00\% \\
+\texttt{plugins/micro\_simd/kairn\_micro\_plugin.cpp} & 668 & \textbf{92.66\%} & 23 & 91.30\% \\
 \texttt{include/ltap\_storage.hpp} & 69 & \textbf{91.30\%} & 18 & 83.33\% \\
 \texttt{include/ltap\_allocator.hpp} & 160 & \textbf{90.62\%} & 26 & 84.62\% \\
-\texttt{include/ltap\_shim.hpp} & 49 & 87.76\% & 17 & 88.24\% \\
-\texttt{src/shim/ltap\_shim.cpp} & 504 & 75.40\% & 37 & 83.78\% \\
+\texttt{include/ltap\_shim.hpp} & 49 & 89.80\% & 17 & 94.12\% \\
+\texttt{src/shim/ltap\_shim.cpp} & 507 & 83.23\% & 37 & 94.59\% \\
 \midrule
-\textbf{Total (Core C++20)} & \textbf{1,503} & \textbf{87.23\%} & \textbf{141} & \textbf{87.94\%} \\
+\textbf{Total (Core C++20: \texttt{include/} + \texttt{src/})} & \textbf{1,524} & \textbf{90.03\%} & \textbf{142} & \textbf{91.55\%} \\
 \bottomrule
 \end{tabular}
 \end{table}
