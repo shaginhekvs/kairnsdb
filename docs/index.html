@@ -283,6 +283,7 @@
       <a href="#benchmarks">Benchmarks</a>
       <a href="#docs" onclick="loadDoc('python_existing_sqlite')">Docs &amp; Guides</a>
       <a href="assets/kairnsdb_paper.pdf" target="_blank">Paper (PDF)</a>
+      <a href="https://pypi.org/project/kairnsdb/" target="_blank">PyPI</a>
       <a class="nav-cta" href="https://github.com/shaginhekvs/kairnsdb" target="_blank">GitHub &rarr;</a>
     </div>
   </div>
@@ -297,9 +298,15 @@
         <p class="hero-sub">
           Keep your existing SQLite <code>.db</code> files, SQL queries, and microsecond WAL writes. KairnsDB decouples analytical queries to swappable CPU, GPU, and NPU backends&mdash;with <strong>zero ETL</strong>, <strong>zero WAL bloat</strong>, and <strong>0 silent divergences</strong>.
         </p>
+        <div style="display:inline-flex;align-items:center;gap:0.6rem;background:#0B1120;color:#E2E8F0;padding:0.5rem 0.85rem;border-radius:10px;font-family:'JetBrains Mono',monospace;font-size:0.84rem;margin-bottom:1.15rem;border:1px solid #1E293B;">
+          <span style="color:#64748B;">$</span>
+          <span>pip install kairnsdb</span>
+          <button onclick="navigator.clipboard.writeText('pip install kairnsdb');this.textContent='Copied!';setTimeout(()=>this.textContent='Copy',1200);" style="background:rgba(148,163,184,0.16);border:1px solid rgba(148,163,184,0.25);color:#CBD5E1;font-family:'Inter',sans-serif;font-size:0.72rem;font-weight:600;padding:0.2rem 0.5rem;border-radius:6px;cursor:pointer;">Copy</button>
+        </div>
         <div class="cta-row">
           <a class="btn-primary" href="#docs" onclick="loadDoc('python_existing_sqlite')">1-Line Python Swap &rarr;</a>
-          <a class="btn-secondary" href="https://github.com/shaginhekvs/kairnsdb/releases/download/v0.1.0/kairnsdb-v0.1.0-macos-arm64.tar.gz">Download macOS arm64 (6.4 MB)</a>
+          <a class="btn-secondary" href="https://pypi.org/project/kairnsdb/" target="_blank">PyPI (v0.1.0)</a>
+          <a class="btn-secondary" href="https://github.com/shaginhekvs/kairnsdb/releases/tag/v0.1.0" target="_blank">macOS arm64 Binary</a>
           <a class="btn-secondary" href="assets/kairnsdb_paper.pdf" target="_blank">Paper (PDF)</a>
         </div>
       </div>
@@ -475,6 +482,7 @@
 <footer>
   <div class="container">
     <strong>KairnsDB</strong> &middot; Created by Keshav Singh &middot;
+    <a href="https://pypi.org/project/kairnsdb/" target="_blank">PyPI</a> &middot;
     <a href="https://github.com/shaginhekvs/kairnsdb" target="_blank">GitHub Repository</a> &middot;
     <a href="assets/kairnsdb_paper.pdf" target="_blank">Research Paper (PDF)</a>
   </div>
