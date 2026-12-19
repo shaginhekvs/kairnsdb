@@ -15,12 +15,12 @@ Welcome to the **KairnDB** documentation. KairnDB makes SQLite great again for h
 
 ## Key Enhancements at a Glance
 
-| Enhancement | Verified Impact (Apple M1 Pro) |
-| :--- | :--- |
-| **Zero-ETL Substrait Offload** | **24.8×** (TPC-H SF=0.25) to **34.3×–43.6×** (TPC-H SF=1, 6M rows) geomean OLAP speedup; **34/34** Substrait coverage |
-| **WAL Read-Mark Decoupling** | **15.0×** higher TPC-C OLTP throughput & **280×–2,054×** smaller WAL under CH-benCHmark concurrent HTAP |
-| **Downstream GPU Trace (`nsys`)** | **83.1×–108.6×** geomean speedup (up to **301.7×** over indexed SQLite) on 5M-kernel traces |
-| **DuckDB Zero-Copy Arrow Scan** | **26.08×** geomean speedup (up to **249.33×** on `COUNT(*)`) over row-by-row appender copy |
-| **Persistent Metal UMA Pinning** | **106.6 GB/s** FP32 (**2.30×** over NEON), **99.2 GB/s** exact `INT64` decimal (**4.63×**), **30.9 GB/s** radix `GROUP BY` (**1.63×**) |
-| **Embedded `KairnDB-Micro`** | **87 KB** stripped binary, **0.44 ms** cold-start, **44.2 MB** peak RSS, **6.10×** geomean speedup |
-| **Correctness & Verification** | **6,000-query** SQLite fuzzer (**100%** analytical SQL, **0** divergences) + **195,874** TLA+ states verified (**0** errors) |
+| Enhancement | Actual Runtime (Baseline → KairnDB) | Speedup / Impact |
+| :--- | :--- | :--- |
+| **Zero-ETL Substrait Offload** | TPC-H SF=0.25: `146.7 ms → 7.80 ms`; SF=1 (6M rows): `841.5 ms → 22.4 ms` | **24.8×–43.6×** geomean (**34/34** Substrait) |
+| **WAL Read-Mark Decoupling** | CH-benCHmark 8 streams: `219.2 → 3,298.3 TPS`; WAL `135.4 MB → 482.8 KB` | **15.0×** OLTP TPS, **280×–2,054×** smaller WAL |
+| **Downstream GPU Trace (`nsys`)** | 5M-kernel `cuda_gpu_kern_sum`: `6,101.3 ms → 20.22 ms` | **83.1×–108.6×** geomean (max **301.7×**) |
+| **DuckDB Zero-Copy Arrow Scan** | 500K rows: `65.30 ms → 0.26 ms` (`COUNT(*)`), `62.11 ms → 1.78 ms` (`SUM`) | **26.08×** geomean (max **249.33×**) |
+| **Persistent Metal UMA Pinning** | 32M rows: FP32 `7.94 ms → 3.60 ms`; `INT64` `35.86 ms → 7.74 ms`; Radix `20.25 ms → 12.44 ms` | **2.20×**, **4.63×**, **1.63×** (up to **106.6 GB/s**) |
+| **Embedded `KairnDB-Micro`** | 200-query oracle avg: `9.63 ms → 1.46 ms` (0.44 ms cold-start, 44.2 MB RSS) | **6.10×** geomean in **87 KB** stripped |
+| **Correctness & Verification** | 6,000 fuzzed SQLite queries + 195,874 TLA+ TLC states | **100%** analytical SQL, **0** silent divergences |

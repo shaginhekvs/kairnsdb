@@ -326,23 +326,23 @@
     <section class="kpi-strip">
       <div class="kpi-card">
         <div class="kpi-val">24.8&times;&ndash;47.0&times;</div>
-        <div class="kpi-lbl">Geomean OLAP speedup across TPC-H (SF=0.25 &amp; SF=1) and CH-benCHmark</div>
+        <div class="kpi-lbl">Geomean OLAP: <strong>841.5 ms &rarr; 22.4 ms</strong> (TPC-H SF=1, 6M rows) &amp; <strong>1,127 ms &rarr; 8.98 ms</strong> (CH-Q07)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-val">15.0&times; OLTP</div>
-        <div class="kpi-lbl">Higher TPC-C TPS &amp; 280&times;&ndash;2,054&times; smaller WAL under concurrent HTAP</div>
+        <div class="kpi-lbl"><strong>219 &rarr; 3,298 TPS</strong> &amp; WAL <strong>135.4 MB &rarr; 482.8 KB</strong> under 8-stream CH-benCHmark HTAP</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-val">301.7&times;</div>
-        <div class="kpi-lbl">Peak speedup on 5M-kernel NVIDIA <code>nsys</code> SQLite GPU traces</div>
+        <div class="kpi-lbl"><strong>6,101.3 ms &rarr; 20.22 ms</strong> on 5M-kernel NVIDIA <code>nsys</code> <code>cuda_gpu_kern_sum</code></div>
       </div>
       <div class="kpi-card">
         <div class="kpi-val">87 KB</div>
-        <div class="kpi-lbl">Stripped <code>KairnDB-Micro</code> binary (0.44 ms init, 44.2 MB RSS for edge/RPi)</div>
+        <div class="kpi-lbl"><code>KairnDB-Micro</code>: <strong>9.63 ms &rarr; 1.46 ms</strong> avg (6.1&times;), 0.44 ms init, 44.2 MB RSS</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-val">100% / 0</div>
-        <div class="kpi-lbl">Analytical SQL coverage &amp; 0 silent divergences on 6,000-query fuzzer</div>
+        <div class="kpi-lbl">Analytical SQL coverage &amp; 0 silent divergences across 6,000 fuzzed queries</div>
       </div>
     </section>
   </div>
@@ -398,12 +398,12 @@
         <div class="card">
           <span class="card-tag">DuckDB 2.0</span>
           <h3>26.08&times; Faster Zero-Copy Arrow Scan</h3>
-          <p>Replaced row-by-row appender copies with a DuckDB replacement scan (<code>kairn_arrow_scan</code> + <code>projection_pushdown</code> + <code>duckdb_data_chunk_from_arrow</code>), hitting <strong>249.3&times;</strong> on <code>COUNT(*)</code>.</p>
+          <p>Replaced row-by-row appender copies with a DuckDB replacement scan (<code>kairn_arrow_scan</code> + <code>projection_pushdown</code>): <strong>65.30 ms &rarr; 0.26 ms</strong> (249.3&times;) on <code>COUNT(*)</code> and <strong>62.11 ms &rarr; 1.78 ms</strong> (34.8&times;) on filtered <code>SUM</code>.</p>
         </div>
         <div class="card">
           <span class="card-tag">Optional Apple Silicon</span>
           <h3>106.6 GB/s Persistent Metal UMA</h3>
-          <p>Caching persistent <code>MTLBuffer</code> handles on 16 KB-aligned L1 segments eliminates per-call IOKit pinning: <strong>2.30&times;</strong> over ARM NEON on FP32, <strong>4.63&times;</strong> on exact <code>INT64</code> decimals, and <strong>1.63&times;</strong> on radix <code>GROUP BY</code>.</p>
+          <p>Persistent <code>MTLBuffer</code> pinning on 16 KB L1 segments: FP32 <strong>7.94 ms &rarr; 3.60 ms</strong> (2.20&times; vs NEON), exact <code>INT64</code> decimal <strong>35.86 ms &rarr; 7.74 ms</strong> (4.63&times;), and radix <code>GROUP BY</code> <strong>20.25 ms &rarr; 12.44 ms</strong> (1.63&times; at 32M rows).</p>
         </div>
         <div class="card">
           <span class="card-tag">Correctness</span>

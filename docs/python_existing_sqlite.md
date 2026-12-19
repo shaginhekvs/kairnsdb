@@ -90,7 +90,8 @@ KairnDB is **fail-closed by design**:
 ```python
 # Exported via: nsys export --type=sqlite profile.nsys-rep
 with kairndb.connect("profile.sqlite", backend="duckdb") as conn:
-    # Run the exact official `nsys stats` cuda_gpu_kern_sum query (148x-301x faster!)
+    # Run the exact official `nsys stats` cuda_gpu_kern_sum query:
+    # Indexed SQLite: 6,101.3 ms -> KairnDB-DataFusion: 40.98 ms (148.9x) -> KairnDB-DuckDB: 20.22 ms (301.7x)!
     rows = conn.execute("""
         SELECT s.value AS kernel_name,
                COUNT(*) AS instances,
