@@ -1,6 +1,6 @@
 # Development & Contributing Guide
 
-KairnSDB is designed for modular, low-friction contributions from both human engineers and coding agents. Every subsystem directory contains a local `AGENTS.md` documenting local invariants and verification commands.
+KairnsDB is designed for modular, low-friction contributions from both human engineers and coding agents. Every subsystem directory contains a local `AGENTS.md` documenting local invariants and verification commands.
 
 ## Prerequisites
 
@@ -11,8 +11,8 @@ KairnSDB is designed for modular, low-friction contributions from both human eng
 ## Build & Test Commands
 
 ```bash
-make build           # Build C++20 core + DuckDB + Metal/SIMD + KairnSDB-Micro
-make test            # Run C++ unit/dual-plugin suite + 200-query KairnSDB-Micro oracle
+make build           # Build C++20 core + DuckDB + Metal/SIMD + KairnsDB-Micro
+make test            # Run C++ unit/dual-plugin suite + 200-query KairnsDB-Micro oracle
 make datafusion-lite # Build size-optimized 13.5 MB Rust DataFusion C-ABI plugin
 make fuzz            # Run 6,000-query SQLite grammar fuzzer + SQLancer TLP/NoREC
 make test-sf1        # Run full 22-query TPC-H SF=1 (6.0M rows) parity check

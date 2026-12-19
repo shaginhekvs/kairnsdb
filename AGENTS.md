@@ -1,6 +1,6 @@
-# AGENTS.md — KairnSDB Contributor & Agent Guide
+# AGENTS.md — KairnsDB Contributor & Agent Guide
 
-Welcome to **KairnSDB** — a decoupled, zero-ETL embedded HTAP architecture that keeps SQLite's SQL layer and WAL OLTP engine untouched while bridging analytical queries to swappable CPU, GPU, and NPU backends over a pure C-ABI (`OlapEngineVTable` + Substrait + Arrow C Data Interface).
+Welcome to **KairnsDB** — a decoupled, zero-ETL embedded HTAP architecture that keeps SQLite's SQL layer and WAL OLTP engine untouched while bridging analytical queries to swappable CPU, GPU, and NPU backends over a pure C-ABI (`OlapEngineVTable` + Substrait + Arrow C Data Interface).
 
 This guide is for both **human contributors** and **coding agents**. Each subsystem directory has a focused local `AGENTS.md` with module-specific recipes and invariants:
 
@@ -18,8 +18,8 @@ This guide is for both **human contributors** and **coding agents**. Each subsys
 ## Quick Start for Contributors
 
 ```bash
-make build           # Build C++20 core + DuckDB + Metal/SIMD + KairnSDB-Micro
-make test            # Run C++ unit/dual-plugin suite + KairnSDB-Micro differential oracle
+make build           # Build C++20 core + DuckDB + Metal/SIMD + KairnsDB-Micro
+make test            # Run C++ unit/dual-plugin suite + KairnsDB-Micro differential oracle
 make datafusion-lite # Build size-optimized Rust DataFusion Substrait C-ABI plugin
 make fuzz            # Run grammar-based SQLite SQL fuzzer + TLP/NoREC oracles
 make test-sf1        # Run full 22-query TPC-H SF=1 parity test

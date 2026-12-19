@@ -1,7 +1,7 @@
 # tla/ — Formal TLA+ Safety Specification
 
 ## Purpose
-Formally models KairnSDB's concurrency and crash-recovery protocol (`SqliteLtapSI.tla` / `SqliteLtapSI.cfg`): concurrent OLTP WAL commits, async WAL fsync, Log Applier manifest swaps, bounded `PASSIVE` checkpoints, concurrent EBR readers, deferred garbage reclamation, and abrupt power-loss recovery.
+Formally models KairnsDB's concurrency and crash-recovery protocol (`SqliteLtapSI.tla` / `SqliteLtapSI.cfg`): concurrent OLTP WAL commits, async WAL fsync, Log Applier manifest swaps, bounded `PASSIVE` checkpoints, concurrent EBR readers, deferred garbage reclamation, and abrupt power-loss recovery.
 
 ## Core Safety Invariants
 1. `TypeOK`

@@ -1,5 +1,5 @@
 """
-KairnSDB — 1-line drop-in analytical acceleration for existing SQLite databases.
+KairnsDB — 1-line drop-in analytical acceleration for existing SQLite databases.
 
 Swap in:
     import kairnsdb as sqlite3
@@ -194,7 +194,7 @@ def connect(
     tables: list[str] | None = None,
     min_olap_rows: int = 1000,
 ) -> KairnConnection:
-    """Open an existing SQLite database with KairnSDB analytical acceleration."""
+    """Open an existing SQLite database with KairnsDB analytical acceleration."""
     return KairnConnection(
         db_path=db_path,
         backend=backend,

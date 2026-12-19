@@ -1,6 +1,6 @@
-# Contributing to KairnSDB
+# Contributing to KairnsDB
 
-Thank you for contributing to **KairnSDB**! Because KairnSDB is a hybrid transactional/analytical database engine with strict correctness and performance guarantees, all contributions must preserve the two-plane boundary and pass our verification gates.
+Thank you for contributing to **KairnsDB**! Because KairnsDB is a hybrid transactional/analytical database engine with strict correctness and performance guarantees, all contributions must preserve the two-plane boundary and pass our verification gates.
 
 ## Adding a New Plane 2 Execution Plugin
 
@@ -13,7 +13,7 @@ Thank you for contributing to **KairnSDB**! Because KairnSDB is a hybrid transac
                                OlapEngineVTable* out_vtable);
    ```
 4. Implement `get_capabilities`, `compile_substrait` (and/or `compile_sql`), `execute`, `cancel`, `destroy_plan`, `free_error`, and `destroy_engine`.
-5. **Fail-Closed Rule**: If your plugin does not support a SQL operator, collation, or Substrait extension URI, return a non-zero status from `compile_*` so KairnSDB's router falls back cleanly to SQLite or another tier.
+5. **Fail-Closed Rule**: If your plugin does not support a SQL operator, collation, or Substrait extension URI, return a non-zero status from `compile_*` so KairnsDB's router falls back cleanly to SQLite or another tier.
 
 ## Mandatory Pre-PR Verification Gates
 

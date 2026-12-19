@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kairnsdb"
 version = "0.1.0"
-description = "KairnSDB: 1-line drop-in zero-ETL columnar analytics and modular Substrait HTAP for existing SQLite databases"
+description = "KairnsDB: 1-line drop-in zero-ETL columnar analytics and modular Substrait HTAP for existing SQLite databases"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Keshav Singh" }]

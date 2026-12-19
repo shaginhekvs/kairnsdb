@@ -1,6 +1,6 @@
 # GPU, SIMD & Accelerator Execution
 
-KairnSDB's core architecture runs portably on any CPU via vectorized SIMD (AVX2/AVX-512 on x86_64, NEON on ARM64). Through Plane 2's `OlapEngineVTable` C-ABI and page-aligned Apache Arrow buffers, KairnSDB also supports optional hardware-accelerator backends—including GPUs (Apple Metal UMA, CUDA, Vulkan) and emerging NPUs (Apple Neural Engine / CoreML, ONNX NPU).
+KairnsDB's core architecture runs portably on any CPU via vectorized SIMD (AVX2/AVX-512 on x86_64, NEON on ARM64). Through Plane 2's `OlapEngineVTable` C-ABI and page-aligned Apache Arrow buffers, KairnsDB also supports optional hardware-accelerator backends—including GPUs (Apple Metal UMA, CUDA, Vulkan) and emerging NPUs (Apple Neural Engine / CoreML, ONNX NPU).
 
 ![Hardware Roofline and Persistent Metal UMA](assets/fig_hardware_roofline.png)
 
@@ -16,7 +16,7 @@ Our evaluation on Apple M1 Pro (16 GB UMA) revealed a critical systems insight:
 
 ### Exact 64-Bit Integer & Radix Hash `GROUP BY` Metal Kernels
 
-Because Metal Shading Language (MSL) lacks hardware FP64 (`double`), KairnSDB implements exact 64-bit integer compute shaders that preserve SQLite's exact numeric semantics:
+Because Metal Shading Language (MSL) lacks hardware FP64 (`double`), KairnsDB implements exact 64-bit integer compute shaders that preserve SQLite's exact numeric semantics:
 
 | Kernel (32M Rows, Apple M1 Pro) | CPU Baseline | Persistent Metal UMA | Speedup | Parity |
 | :--- | :---: | :---: | :---: | :---: |
@@ -26,6 +26,6 @@ Because Metal Shading Language (MSL) lacks hardware FP64 (`double`), KairnSDB im
 
 ## Extending to CUDA, Vulkan, or NPU Backends
 
-Because `OlapEngineVTable` exchanges only Substrait plans and standard Arrow streams, adding a new accelerator plugin requires zero changes to KairnSDB's core:
+Because `OlapEngineVTable` exchanges only Substrait plans and standard Arrow streams, adding a new accelerator plugin requires zero changes to KairnsDB's core:
 - **Discrete GPUs (CUDA / ROCm / Vulkan)**: Stream L1 Arrow batches into pinned host/device buffers (similar to Sirius / `libcudf`) and advertise `LTAP_CAP_*` capabilities.
 - **NPUs (Apple Neural Engine / ONNX NPU)**: Expose vector similarity, embedding projection, or quantized neural scoring operators over Arrow float/int8 tensors for hybrid SQL + local AI queries.

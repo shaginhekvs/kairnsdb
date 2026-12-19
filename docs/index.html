@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>KairnSDB — The Open-Source Embedded HTAP &amp; Analytics Layer for SQLite</title>
+<title>KairnsDB — The Open-Source Embedded HTAP &amp; Analytics Layer for SQLite</title>
 <link rel="icon" type="image/svg+xml" href="assets/kairnsdb-logo.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -274,8 +274,8 @@
 <nav>
   <div class="nav-inner">
     <a class="brand" href="#">
-      <img src="assets/kairnsdb-logo.jpg" alt="KairnSDB Logo">
-      <span>KairnSDB</span>
+      <img src="assets/kairnsdb-logo.jpg" alt="KairnsDB Logo">
+      <span>KairnsDB</span>
     </a>
     <div class="nav-links">
       <a href="#how-it-works">How It Works</a>
@@ -295,7 +295,7 @@
         <div class="pill"><span class="pill-dot"></span> Open-Source &middot; Python &amp; C++20 &middot; Existing SQLite Ready</div>
         <h1>Make <span class="grad-text">SQLite Great Again</span> for Analytics &amp; HTAP.</h1>
         <p class="hero-sub">
-          Keep your existing SQLite <code>.db</code> files, SQL queries, and microsecond WAL writes. KairnSDB decouples analytical queries to swappable CPU, GPU, and NPU backends&mdash;with <strong>zero ETL</strong>, <strong>zero WAL bloat</strong>, and <strong>0 silent divergences</strong>.
+          Keep your existing SQLite <code>.db</code> files, SQL queries, and microsecond WAL writes. KairnsDB decouples analytical queries to swappable CPU, GPU, and NPU backends&mdash;with <strong>zero ETL</strong>, <strong>zero WAL bloat</strong>, and <strong>0 silent divergences</strong>.
         </p>
         <div class="cta-row">
           <a class="btn-primary" href="#docs" onclick="loadDoc('python_existing_sqlite')">1-Line Python Swap &rarr;</a>
@@ -338,7 +338,7 @@
       </div>
       <div class="kpi-card">
         <div class="kpi-val">87 KB</div>
-        <div class="kpi-lbl"><code>KairnSDB-Micro</code>: <strong>9.63 ms &rarr; 1.46 ms</strong> avg (6.1&times;), 0.44 ms init, 44.2 MB RSS</div>
+        <div class="kpi-lbl"><code>KairnsDB-Micro</code>: <strong>9.63 ms &rarr; 1.46 ms</strong> avg (6.1&times;), 0.44 ms init, 44.2 MB RSS</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-val">100% / 0</div>
@@ -351,9 +351,9 @@
   <section id="how-it-works" class="block">
     <div class="container">
       <div class="sec-head">
-        <div class="sec-eyebrow">How KairnSDB Works</div>
+        <div class="sec-eyebrow">How KairnsDB Works</div>
         <h2>Zero-ETL analytics on your existing SQLite files</h2>
-        <p class="sec-sub">Named after a <em>cairn</em>&mdash;a stacked stone trail marker&mdash;KairnSDB layers immutable columnar segments over SQLite's OLTP store and routes every query safely.</p>
+        <p class="sec-sub">Named after a <em>cairn</em>&mdash;a stacked stone trail marker&mdash;KairnsDB layers immutable columnar segments over SQLite's OLTP store and routes every query safely.</p>
       </div>
       <div class="steps-grid">
         <div class="step-card">
@@ -369,7 +369,7 @@
         <div class="step-card">
           <span class="step-num">03 &middot; ACCELERATE</span>
           <h3>Dispatch to Any CPU, GPU, or NPU</h3>
-          <p>Analytical SQL compiles to Substrait/Arrow across swappable plugins (DataFusion, DuckDB zero-copy scan, 87 KB <code>KairnSDB-Micro</code>, or Apple Metal UMA), failing closed to SQLite on any edge case.</p>
+          <p>Analytical SQL compiles to Substrait/Arrow across swappable plugins (DataFusion, DuckDB zero-copy scan, 87 KB <code>KairnsDB-Micro</code>, or Apple Metal UMA), failing closed to SQLite on any edge case.</p>
         </div>
       </div>
     </div>
@@ -393,7 +393,7 @@
         <div class="card">
           <span class="card-tag">Plane 2 &middot; C-ABI</span>
           <h3>Swappable CPU, GPU &amp; NPU Backends</h3>
-          <p>Pure C-ABI (<code>OlapEngineVTable</code>) exchanges Substrait plans and zero-copy Arrow streams across Rust DataFusion, C++ DuckDB, <code>KairnSDB-Micro</code>, Apple Metal UMA, and future CUDA/Vulkan/NPU plugins.</p>
+          <p>Pure C-ABI (<code>OlapEngineVTable</code>) exchanges Substrait plans and zero-copy Arrow streams across Rust DataFusion, C++ DuckDB, <code>KairnsDB-Micro</code>, Apple Metal UMA, and future CUDA/Vulkan/NPU plugins.</p>
         </div>
         <div class="card">
           <span class="card-tag">DuckDB 2.0</span>
@@ -413,7 +413,7 @@
         <div class="card">
           <span class="card-tag">Edge &amp; Embedded</span>
           <h3>87 KB Micro-Engine + Lazy Hybrid</h3>
-          <p>Ship <code>KairnSDB-Micro</code> compiled-in for instant 0.44 ms edge aggregations under 45 MB RAM, and lazily <code>dlopen</code> 13.5 MB <code>DataFusion-Lite</code> (&minus;81.9% stripped) only for complex joins or windows.</p>
+          <p>Ship <code>KairnsDB-Micro</code> compiled-in for instant 0.44 ms edge aggregations under 45 MB RAM, and lazily <code>dlopen</code> 13.5 MB <code>DataFusion-Lite</code> (&minus;81.9% stripped) only for complex joins or windows.</p>
         </div>
       </div>
     </div>
@@ -436,7 +436,7 @@
         <button class="g-tab" onclick="showFig(4, this)">Embedded Pareto Frontier</button>
       </div>
       <div class="gallery-frame">
-        <img id="fig-img" src="assets/fig_architecture.png" alt="KairnSDB Architecture">
+        <img id="fig-img" src="assets/fig_architecture.png" alt="KairnsDB Architecture">
       </div>
       <p class="gallery-cap" id="fig-cap"></p>
     </div>
@@ -474,7 +474,7 @@
 
 <footer>
   <div class="container">
-    <strong>KairnSDB</strong> &middot; Created by Keshav Singh &middot;
+    <strong>KairnsDB</strong> &middot; Created by Keshav Singh &middot;
     <a href="https://github.com/shaginhekvs/kairnsdb" target="_blank">GitHub Repository</a> &middot;
     <a href="assets/kairnsdb_paper.pdf" target="_blank">Research Paper (PDF)</a>
   </div>
@@ -499,7 +499,7 @@ rows = conn.execute("""
 conn.execute("INSERT INTO orders VALUES (?, ?, ?)", (999, "books", 29.99))
 conn.commit()`,
 
-`// Attach KairnSDB C++20 shim to any existing SQLite WAL database
+`// Attach KairnsDB C++20 shim to any existing SQLite WAL database
 auto store = std::make_shared<ltap::LtapStore>(256ULL * 1024 * 1024);
 ltap::LtapConnection conn("app.db", store);
 conn.open();
@@ -522,7 +522,7 @@ with kairnsdb.connect("profile.sqlite", backend="duckdb") as conn:
     """)
 # Verified: 6,101.3 ms (indexed SQLite) -> 20.22 ms (301.7x speedup!)`,
 
-`# Cross-compile 87 KB KairnSDB-Micro for 64-bit Raspberry Pi OS (aarch64)
+`# Cross-compile 87 KB KairnsDB-Micro for 64-bit Raspberry Pi OS (aarch64)
 cmake -B build-rpi -G Ninja \\
   -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-rpi-aarch64.cmake \\
   -DCMAKE_BUILD_TYPE=Release
@@ -550,7 +550,7 @@ rows = conn.<span class="fn">execute</span>(<span class="str">"""
 conn.<span class="fn">execute</span>(<span class="str">"INSERT INTO orders VALUES (?, ?, ?)"</span>, (<span class="num">999</span>, <span class="str">"books"</span>, <span class="num">29.99</span>))
 conn.<span class="fn">commit</span>()`,
 
-`<span class="cmt">// Attach KairnSDB C++20 shim to any existing SQLite WAL database</span>
+`<span class="cmt">// Attach KairnsDB C++20 shim to any existing SQLite WAL database</span>
 <span class="kw">auto</span> store = std::make_shared&lt;ltap::<span class="fn">LtapStore</span>&gt;(<span class="num">256ULL</span> * <span class="num">1024</span> * <span class="num">1024</span>);
 ltap::<span class="fn">LtapConnection</span> conn(<span class="str">"app.db"</span>, store);
 conn.<span class="fn">open</span>();
@@ -573,7 +573,7 @@ conn.<span class="fn">load_plugin</span>(<span class="str">"./build/libltap_duck
     """</span>)
 <span class="cmt"># Verified: 6,101.3 ms (indexed SQLite) -> 20.22 ms (301.7x speedup!)</span>`,
 
-`<span class="cmt"># Cross-compile 87 KB KairnSDB-Micro for 64-bit Raspberry Pi OS (aarch64)</span>
+`<span class="cmt"># Cross-compile 87 KB KairnsDB-Micro for 64-bit Raspberry Pi OS (aarch64)</span>
 cmake -B build-rpi -G Ninja \\
   -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-rpi-aarch64.cmake \\
   -DCMAKE_BUILD_TYPE=Release
@@ -602,7 +602,7 @@ showSnippet(0);
 const FIGS = [
   {
     src: 'assets/fig_architecture.png',
-    cap: 'Strict Two-Plane Architecture of KairnSDB: SQLite C-API interception routes OLTP untouched to Stock SQLite while post-WAL CDC feeds Plane 1 page-aligned Arrow/BitPacked segments and Plane 2 swappable CPU/GPU/NPU plugins with zero WAL read-marks.'
+    cap: 'Strict Two-Plane Architecture of KairnsDB: SQLite C-API interception routes OLTP untouched to Stock SQLite while post-WAL CDC feeds Plane 1 page-aligned Arrow/BitPacked segments and Plane 2 swappable CPU/GPU/NPU plugins with zero WAL read-marks.'
   },
   {
     src: 'assets/fig_olap_speedup.png',
@@ -618,7 +618,7 @@ const FIGS = [
   },
   {
     src: 'assets/fig_pareto_embedded.png',
-    cap: 'KairnSDB-Micro (87 KB, 44.2 MB RSS, 0.44 ms init) and KairnSDB-Hybrid (87 KB base + lazy 13.5 MB DataFusion-Lite) define the embedded Pareto frontier.'
+    cap: 'KairnsDB-Micro (87 KB, 44.2 MB RSS, 0.44 ms init) and KairnsDB-Hybrid (87 KB base + lazy 13.5 MB DataFusion-Lite) define the embedded Pareto frontier.'
   }
 ];
 

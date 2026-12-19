@@ -1,6 +1,6 @@
-# Getting Started with KairnSDB
+# Getting Started with KairnsDB
 
-Get KairnSDB running on your machine in under 2 minutes. You keep your existing SQLite database file, schema, and SQL queries—KairnSDB handles zero-ETL columnar mirroring and vectorized execution behind SQLite's C-API.
+Get KairnsDB running on your machine in under 2 minutes. You keep your existing SQLite database file, schema, and SQL queries—KairnsDB handles zero-ETL columnar mirroring and vectorized execution behind SQLite's C-API.
 
 ## 1. Option A: Download Prebuilt Binary (Apple Silicon `macOS arm64`)
 
@@ -17,10 +17,10 @@ tar -xzf kairnsdb-v0.1.0-macos-arm64.tar.gz
 git clone https://github.com/shaginhekvs/kairnsdb.git
 cd kairnsdb
 
-# Build C++20 core + DuckDB zero-copy plugin + Metal/SIMD + KairnSDB-Micro (87 KB)
+# Build C++20 core + DuckDB zero-copy plugin + Metal/SIMD + KairnsDB-Micro (87 KB)
 make build
 
-# Run the full C++ test suite + 200-query KairnSDB-Micro differential oracle
+# Run the full C++ test suite + 200-query KairnsDB-Micro differential oracle
 make test
 ```
 
@@ -32,7 +32,7 @@ make datafusion-lite
 
 ## 2. Drop-In C++ Usage
 
-Attach KairnSDB to any SQLite WAL database, load any Plane 2 plugin via `dlopen`, and run standard SQLite SQL:
+Attach KairnsDB to any SQLite WAL database, load any Plane 2 plugin via `dlopen`, and run standard SQLite SQL:
 
 ```cpp
 #include "ltap_shim.hpp"

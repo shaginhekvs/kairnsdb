@@ -1,12 +1,12 @@
-# KairnSDB Architecture
+# KairnsDB Architecture
 
-KairnSDB enforces a **Strict Two-Plane Separation** behind SQLite's standard C statement-preparation API (`sqlite3_prepare_v2`/`v3`). SQLite's B-tree and Write-Ahead Log (WAL) remain untouched for OLTP, while analytical queries run lock-free over decoupled columnar snapshots.
+KairnsDB enforces a **Strict Two-Plane Separation** behind SQLite's standard C statement-preparation API (`sqlite3_prepare_v2`/`v3`). SQLite's B-tree and Write-Ahead Log (WAL) remain untouched for OLTP, while analytical queries run lock-free over decoupled columnar snapshots.
 
-![KairnSDB Two-Plane Architecture](assets/fig_architecture.png)
+![KairnsDB Two-Plane Architecture](assets/fig_architecture.png)
 
 ## Why Not a SQLite Virtual Table (`xBestIndex`)?
 
-SQLite's loadable virtual table API (`sqlite3_create_module`) uses `xBestIndex` to negotiate single-table filter predicates and scan costs. It **cannot** push down multi-table joins or `GROUP BY` aggregations—trapping analytical queries inside SQLite's row-at-a-time Virtual Database Engine (VDBE). Intercepting at `sqlite3_prepare_v2`/`v3` lets KairnSDB route full analytical query trees to vectorized Plane 2 engines while preserving 100% SQLite SQL compatibility via fail-closed fallback.
+SQLite's loadable virtual table API (`sqlite3_create_module`) uses `xBestIndex` to negotiate single-table filter predicates and scan costs. It **cannot** push down multi-table joins or `GROUP BY` aggregations—trapping analytical queries inside SQLite's row-at-a-time Virtual Database Engine (VDBE). Intercepting at `sqlite3_prepare_v2`/`v3` lets KairnsDB route full analytical query trees to vectorized Plane 2 engines while preserving 100% SQLite SQL compatibility via fail-closed fallback.
 
 ## Plane 1: Shared LTAP Storage, Allocator & EBR
 
@@ -27,7 +27,7 @@ Plane 2 loads analytical backends dynamically via `dlopen` (`sqlite_ltap_plugin_
 
 - **Rust DataFusion** (Primary native Substrait backend, 34/34 coverage, 13.5 MB `release-lite`).
 - **C++ DuckDB 2.0** (Zero-copy Arrow replacement scan `kairn_arrow_scan` with `projection_pushdown` — **26.08×** faster than row-by-row appender ingestion).
-- **KairnSDB-Micro** (87 KB dependency-free C++20 SIMD SPJGA micro-engine for edge/embedded targets).
+- **KairnsDB-Micro** (87 KB dependency-free C++20 SIMD SPJGA micro-engine for edge/embedded targets).
 - **Optional Accelerators (GPU / NPU)**: Native Apple Metal UMA peer plugin included; the same C-ABI bridges SQLite to CUDA, Vulkan, or NPU/AI-accelerator plugins (CoreML, ONNX NPU) with zero changes to `src/`.
 
 ## 3-Tier Dynamic Typing & Fail-Closed Soundness

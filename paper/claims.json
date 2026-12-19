@@ -46,25 +46,25 @@
     },
     {
       "id": "C8_CORRECTNESS_AND_COVERAGE",
-      "claim": "TLA+ TLC exhaustively verified 195,874 states (31,426 distinct, depth 20) with 0 errors across all 5 safety invariants; 6,000-query grammar-based SQLite SQL fuzzer (16 categories + SQLancer TLP 150/150 + NoREC 150/150 + 50/50 SAVEPOINT) caught 200 initial semantic divergences (NULL sort order, ASCII LIKE, div-by-zero) and reached 5,900/5,900 (100.0%) analytical SQL coverage, 6,000/6,000 (100.0%) overall SQLite coverage, and 0 silent divergences after implementing rewrite_sqlite_semantics; dual-plugin C++ test suite passed 10,365 assertions; AppleClang llvm-cov measured 90.03% core C++20 line coverage (94.66% storage, 94.23% router, 90.62% allocator) and 92.66% KairnSDB-Micro line coverage.",
+      "claim": "TLA+ TLC exhaustively verified 195,874 states (31,426 distinct, depth 20) with 0 errors across all 5 safety invariants; 6,000-query grammar-based SQLite SQL fuzzer (16 categories + SQLancer TLP 150/150 + NoREC 150/150 + 50/50 SAVEPOINT) caught 200 initial semantic divergences (NULL sort order, ASCII LIKE, div-by-zero) and reached 5,900/5,900 (100.0%) analytical SQL coverage, 6,000/6,000 (100.0%) overall SQLite coverage, and 0 silent divergences after implementing rewrite_sqlite_semantics; dual-plugin C++ test suite passed 10,365 assertions; AppleClang llvm-cov measured 90.03% core C++20 line coverage (94.66% storage, 94.23% router, 90.62% allocator) and 92.66% KairnsDB-Micro line coverage.",
       "source": "tla/SqliteLtapSI.tla + bench/fuzz_coverage_results.json + bench/coverage_report.txt + bench/micro_coverage_report.txt",
       "status": "VERIFIED"
     },
     {
       "id": "C9_EMBEDDED_PARETO_TIERS",
-      "claim": "KairnSDB-Micro (C++20 NEON) compiles to 0.085 MB (87 KB) stripped (654.1x smaller than DuckDB 55.73 MB, 158.2x smaller than DataFusion-Lite 13.48 MB), initializes in 0.438 ms, peaks at 44.16 MB RSS (3.92 MB pool peak), matches 200/200 randomized SPJGA differential queries (0 divergences), achieves 6.10x geomean speedup (max 39.44x), and measures 92.66% llvm-cov line coverage (91.30% function coverage). DataFusion-Lite (opt-level=z + thin LTO + strip) shrinks binary size by 81.9% (74.58 MB -> 13.48 MB, 1.903 ms cold-start, 434.12 MB peak RSS), Pareto-dominating DuckDB 2.0 (55.73 MB, 7.837 ms, 437.83 MB RSS).",
+      "claim": "KairnsDB-Micro (C++20 NEON) compiles to 0.085 MB (87 KB) stripped (654.1x smaller than DuckDB 55.73 MB, 158.2x smaller than DataFusion-Lite 13.48 MB), initializes in 0.438 ms, peaks at 44.16 MB RSS (3.92 MB pool peak), matches 200/200 randomized SPJGA differential queries (0 divergences), achieves 6.10x geomean speedup (max 39.44x), and measures 92.66% llvm-cov line coverage (91.30% function coverage). DataFusion-Lite (opt-level=z + thin LTO + strip) shrinks binary size by 81.9% (74.58 MB -> 13.48 MB, 1.903 ms cold-start, 434.12 MB peak RSS), Pareto-dominating DuckDB 2.0 (55.73 MB, 7.837 ms, 437.83 MB RSS).",
       "source": "bench/pareto_tiers_results.json + bench/pareto_micro_results.json + bench/micro_coverage_report.txt",
       "status": "VERIFIED"
     },
     {
       "id": "C10_TPCH_SF1_SCALING",
-      "claim": "At TPC-H SF=1 (6,001,215 lineitem rows, 1,500,000 orders rows), both DataFusion Substrait (28.26 ms geomean) and DuckDB Arrow (22.40 ms geomean) pass 22/22 with 22/22 exact row matches; across the 11 queries Stock SQLite WAL completes within 20 s (841.5 ms geomean; 5 more time out >20 s), KairnSDB achieves 34.3x (DataFusion Substrait, max 511.2x on Q02) and 43.6x (DuckDB Arrow, max 485.4x) paired geometric-mean speedup.",
+      "claim": "At TPC-H SF=1 (6,001,215 lineitem rows, 1,500,000 orders rows), both DataFusion Substrait (28.26 ms geomean) and DuckDB Arrow (22.40 ms geomean) pass 22/22 with 22/22 exact row matches; across the 11 queries Stock SQLite WAL completes within 20 s (841.5 ms geomean; 5 more time out >20 s), KairnsDB achieves 34.3x (DataFusion Substrait, max 511.2x on Q02) and 43.6x (DuckDB Arrow, max 485.4x) paired geometric-mean speedup.",
       "source": "tests/test_tpch_sf1.py + bench/tpch_sf1_results.json",
       "status": "VERIFIED"
     },
     {
       "id": "C11_NSYS_SYNTH_TRACE",
-      "claim": "On a 203.8 MB synthetic exact-schema NVIDIA Nsight Systems (nsys) SQLite trace (5M CUDA kernels, 1M memcpy ops, 500K NVTX ranges), KairnSDB matches Stock SQLite exactly across 5 official nsys stats queries at 83.1x geometric-mean speedup (DataFusion Substrait) and 108.6x (DuckDB Arrow). On cuda_gpu_kern_sum, even indexed SQLite takes 6,101.3 ms vs. 40.98 ms (148.9x) on KairnSDB-DataFusion and 20.22 ms (301.7x) on KairnSDB-DuckDB.",
+      "claim": "On a 203.8 MB synthetic exact-schema NVIDIA Nsight Systems (nsys) SQLite trace (5M CUDA kernels, 1M memcpy ops, 500K NVTX ranges), KairnsDB matches Stock SQLite exactly across 5 official nsys stats queries at 83.1x geometric-mean speedup (DataFusion Substrait) and 108.6x (DuckDB Arrow). On cuda_gpu_kern_sum, even indexed SQLite takes 6,101.3 ms vs. 40.98 ms (148.9x) on KairnsDB-DataFusion and 20.22 ms (301.7x) on KairnsDB-DuckDB.",
       "source": "bench/bench_nsys_trace.py + bench/nsys_trace_results.json",
       "status": "VERIFIED"
     },
@@ -82,7 +82,7 @@
     },
     {
       "id": "C14_CH_BENCHMARK_APPLE",
-      "claim": "On the CH-benCHmark (W=20, 600K order_line rows, 58.4 MB indexed SQLite WAL DB on Apple M1 Pro), KairnSDB matches Stock SQLite identically across 10 analytical queries (47.03x geomean on DataFusion Substrait, max 125.5x on CH-Q07; 27.17x on DuckDB Arrow). Under mixed TPC-C OLTP + 8 concurrent OLAP streams, Stock SQLite WAL collapses to 219.2 TPS (p99 8,634.8 us, 135.4 MB WAL, 0.60 OLAP q/s; peaking at 1,008.3 MB WAL at 2 streams), while KairnSDB-DataFusion sustains 3,298.3 TPS (15.0x), 3,283.4 us p99 (2.63x lower), flat 482.8 KB WAL (280x-2,054x smaller), and 365.9 OLAP q/s (610x), and KairnSDB-DuckDB reaches 516.0 OLAP q/s (860x) at 478.8 KB WAL.",
+      "claim": "On the CH-benCHmark (W=20, 600K order_line rows, 58.4 MB indexed SQLite WAL DB on Apple M1 Pro), KairnsDB matches Stock SQLite identically across 10 analytical queries (47.03x geomean on DataFusion Substrait, max 125.5x on CH-Q07; 27.17x on DuckDB Arrow). Under mixed TPC-C OLTP + 8 concurrent OLAP streams, Stock SQLite WAL collapses to 219.2 TPS (p99 8,634.8 us, 135.4 MB WAL, 0.60 OLAP q/s; peaking at 1,008.3 MB WAL at 2 streams), while KairnsDB-DataFusion sustains 3,298.3 TPS (15.0x), 3,283.4 us p99 (2.63x lower), flat 482.8 KB WAL (280x-2,054x smaller), and 365.9 OLAP q/s (610x), and KairnsDB-DuckDB reaches 516.0 OLAP q/s (860x) at 478.8 KB WAL.",
       "source": "bench/bench_ch_benchmark.py + bench/ch_benchmark_results.json",
       "status": "VERIFIED"
     }
