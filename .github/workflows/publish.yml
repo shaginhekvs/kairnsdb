@@ -22,9 +22,9 @@ jobs:
       - run: twine check dist/*
       - name: Smoke-test installed wheel (1-line SQLite swap-in/out)
         run: |
-          pip install dist/kairndb-*.whl duckdb
+          pip install dist/kairnsdb-*.whl duckdb
           python -c "
-          import os, sqlite3 as stock, kairndb as sqlite3
+          import os, sqlite3 as stock, kairnsdb as sqlite3
           db = '/tmp/ci_kairndb.db'
           c = stock.connect(db)
           c.execute('CREATE TABLE t (id INT, cat TEXT, amt REAL)')
@@ -42,12 +42,12 @@ jobs:
           path: dist/*
 
   publish:
-    name: Publish kairndb to PyPI
+    name: Publish kairnsdb to PyPI
     needs: [build]
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/kairndb
+      url: https://pypi.org/p/kairnsdb
     permissions:
       id-token: write
     steps:

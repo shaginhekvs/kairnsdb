@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kairndb"
+name = "kairnsdb"
 version = "0.1.0"
 description = "KairnDB: 1-line drop-in zero-ETL columnar analytics and modular Substrait HTAP for existing SQLite databases"
 readme = "README.md"
@@ -41,4 +41,4 @@ Issues = "https://github.com/shaginhekvs/kairnsdb/issues"
 
 [tool.setuptools.packages.find]
 where = ["python"]
-include = ["kairndb*"]
+include = ["kairnsdb*"]

@@ -19,11 +19,11 @@ KairnDB accelerates analytical queries (OLAP) directly behind SQLite's standard 
 
 ## Swap In in 1 Line (Swap Out in 1 Line)
 
-Install from PyPI (`pip install kairndb`) and keep your existing `.db` file, schema, and SQL queries untouched:
+Install from PyPI (`pip install kairnsdb`) and keep your existing `.db` file, schema, and SQL queries untouched:
 
 ```diff
 - import sqlite3
-+ import kairndb as sqlite3   # 1-line swap-in — revert anytime, zero lock-in!
++ import kairnsdb as sqlite3   # 1-line swap-in — revert anytime, zero lock-in!
 
   conn = sqlite3.connect("my_existing_app.db")
   rows = conn.execute("SELECT category, COUNT(*), SUM(amount) FROM orders GROUP BY category").fetchall()

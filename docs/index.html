@@ -359,7 +359,7 @@
         <div class="step-card">
           <span class="step-num">01 &middot; SWAP IN / OUT</span>
           <h3>1-Line Drop-In, Zero Lock-In</h3>
-          <p>Change <code>import sqlite3</code> to <code>import kairndb as sqlite3</code> (or wrap <code>LtapConnection</code> in C++20) on any existing <code>.db</code> file. Revert that 1 line anytime&mdash;your SQLite file format is never altered.</p>
+          <p>Change <code>import sqlite3</code> to <code>import kairnsdb as sqlite3</code> (or wrap <code>LtapConnection</code> in C++20) on any existing <code>.db</code> file. Revert that 1 line anytime&mdash;your SQLite file format is never altered.</p>
         </div>
         <div class="step-card">
           <span class="step-num">02 &middot; DECOUPLE</span>
@@ -484,7 +484,7 @@
 const SNIPPETS_RAW = [
 `# 1-line swap-in for ANY existing Python SQLite app (revert to swap out!)
 # - import sqlite3
-import kairndb as sqlite3
+import kairnsdb as sqlite3
 
 conn = sqlite3.connect("my_existing_app.db")  # Untouched .db file!
 
@@ -513,7 +513,7 @@ auto st = conn.prepare(
 
 `# Accelerate 5M-kernel NVIDIA Nsight Systems (nsys) SQLite traces
 # Exported via: nsys export --type=sqlite profile.nsys-rep
-with kairndb.connect("profile.sqlite", backend="duckdb") as conn:
+with kairnsdb.connect("profile.sqlite", backend="duckdb") as conn:
     rows = conn.execute("""
         SELECT s.value, COUNT(*), SUM(k.end - k.start) / 1e6 AS ms
         FROM CUPTI_ACTIVITY_KIND_KERNEL k
@@ -535,7 +535,7 @@ cmake --build build-rpi --target sqlite_ltap kairn_micro
 const SNIPPETS_HTML = [
 `<span class="cmt"># 1-line swap-in for ANY existing Python SQLite app (revert to swap out!)</span>
 <span class="cmt"># - import sqlite3</span>
-<span class="kw">import</span> kairndb <span class="kw">as</span> sqlite3
+<span class="kw">import</span> kairnsdb <span class="kw">as</span> sqlite3
 
 conn = sqlite3.<span class="fn">connect</span>(<span class="str">"my_existing_app.db"</span>)  <span class="cmt"># Untouched .db file!</span>
 
@@ -564,7 +564,7 @@ conn.<span class="fn">load_plugin</span>(<span class="str">"./build/libltap_duck
 
 `<span class="cmt"># Accelerate 5M-kernel NVIDIA Nsight Systems (nsys) SQLite traces</span>
 <span class="cmt"># Exported via: nsys export --type=sqlite profile.nsys-rep</span>
-<span class="kw">with</span> kairndb.<span class="fn">connect</span>(<span class="str">"profile.sqlite"</span>, backend=<span class="str">"duckdb"</span>) <span class="kw">as</span> conn:
+<span class="kw">with</span> kairnsdb.<span class="fn">connect</span>(<span class="str">"profile.sqlite"</span>, backend=<span class="str">"duckdb"</span>) <span class="kw">as</span> conn:
     rows = conn.<span class="fn">execute</span>(<span class="str">"""
         SELECT s.value, COUNT(*), SUM(k.end - k.start) / 1e6 AS ms
         FROM CUPTI_ACTIVITY_KIND_KERNEL k

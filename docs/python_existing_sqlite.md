@@ -8,7 +8,7 @@ Because KairnDB never modifies your SQLite `.db` file format and exposes a DB-AP
 
 ```diff
 - import sqlite3
-+ import kairndb as sqlite3   # <-- 1-line swap-in (revert to swap back out!)
++ import kairnsdb as sqlite3   # <-- 1-line swap-in (revert to swap back out!)
 
   conn = sqlite3.connect("my_existing_app.db")
 
@@ -27,14 +27,14 @@ Because KairnDB never modifies your SQLite `.db` file format and exposes a DB-AP
 
 ### Why Swap-Out Is 100% Lossless
 - **Untouched `.db` file**: All durable state lives in your standard SQLite B-tree + WAL file. Plane 1's Arrow/BitPacked columnar cache is purely an in-process derived acceleration tier.
-- **Zero lock-in**: Removing KairnDB (reverting `import kairndb as sqlite3` back to `import sqlite3`, or relinking stock `libsqlite3` in C/C++) leaves your database 100% readable by every SQLite CLI, ORM, and backup tool.
+- **Zero lock-in**: Removing KairnDB (reverting `import kairnsdb as sqlite3` back to `import sqlite3`, or relinking stock `libsqlite3` in C/C++) leaves your database 100% readable by every SQLite CLI, ORM, and backup tool.
 - **Coexists with unmodified apps**: Other processes using stock `sqlite3` can continue reading/writing the same `.db` file; KairnDB checks `PRAGMA data_version` and refreshes automatically.
 
 ## 1. Install from PyPI
 
 ```bash
-pip install kairndb            # DataFusion Substrait backend included
-pip install "kairndb[duckdb]"  # Optional: also install DuckDB backend
+pip install kairnsdb            # DataFusion Substrait backend included
+pip install "kairnsdb[duckdb]"  # Optional: also install DuckDB backend
 ```
 
 ## 2. Explicit Backend Selection (Optional)
@@ -42,10 +42,10 @@ pip install "kairndb[duckdb]"  # Optional: also install DuckDB backend
 You can also pass `backend="datafusion"` (native Substrait, default) or `backend="duckdb"` (vectorized Arrow) directly:
 
 ```python
-import kairndb
+import kairnsdb
 
 # Open your existing SQLite database — zero migration, zero schema changes
-with kairndb.connect("my_existing_app.db", backend="datafusion") as conn:
+with kairnsdb.connect("my_existing_app.db", backend="datafusion") as conn:
     # 1. Analytical SQL runs lock-free on Plane 2 (DataFusion Substrait) with 0 WAL read-marks
     top_categories = conn.execute("""
         SELECT category, COUNT(*) AS n, SUM(amount) AS total_rev
@@ -69,10 +69,10 @@ Switch between **Apache DataFusion** (native Substrait, 34/34 coverage) and **Du
 
 ```python
 # Native Substrait execution (Apache DataFusion)
-conn = kairndb.connect("analytics.db", backend="datafusion")
+conn = kairnsdb.connect("analytics.db", backend="datafusion")
 
 # Or vectorized DuckDB Arrow execution
-conn = kairndb.connect("analytics.db", backend="duckdb")
+conn = kairnsdb.connect("analytics.db", backend="duckdb")
 ```
 
 ## 4. What Happens to Existing SQLite Features?
@@ -87,7 +87,7 @@ KairnDB is **fail-closed by design**:
 
 ```python
 # Exported via: nsys export --type=sqlite profile.nsys-rep
-with kairndb.connect("profile.sqlite", backend="duckdb") as conn:
+with kairnsdb.connect("profile.sqlite", backend="duckdb") as conn:
     # Run the exact official `nsys stats` cuda_gpu_kern_sum query:
     # Indexed SQLite: 6,101.3 ms -> KairnDB-DataFusion: 40.98 ms (148.9x) -> KairnDB-DuckDB: 20.22 ms (301.7x)!
     rows = conn.execute("""
