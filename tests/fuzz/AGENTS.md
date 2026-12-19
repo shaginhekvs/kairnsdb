@@ -1,11 +1,18 @@
-# tests/fuzz/ — Grammar-Based SQLite SQL Fuzzer & Differential Oracle
+# tests/fuzz/ — Grammar-Based SQLite SQL Fuzzer & Differential Oracles
 
-## Scope
-- `sqlite_fuzzer.py`: Generates and executes 5,000+ randomized queries across 16 SQLite SQL grammar categories plus SQLancer TLP (Ternary Logic Partitioning) and NoREC (Non-Optimizing Reference Engine Construction) oracles.
-- Compares Stock SQLite WAL against Kairn's Plane 2 Substrait engine (DataFusion + DuckDB) and Kairn-Hybrid fail-closed router, asserting exact value and storage-class parity (`INTEGER`/`FLOAT`/`TEXT`/`NULL`).
+## Purpose
+Continuously stress-tests KairnDB's router, semantic lowering (`rewrite_sqlite_semantics`), and Plane 2 backends against Stock SQLite WAL across randomized SQLite SQL queries plus SQLancer TLP (Ternary Logic Partitioning) and NoREC (Non-Optimizing Reference Engine Construction) oracles.
 
-## Running
+## How to Run
 ```bash
+make fuzz
+# or directly:
 bench/engine-bakeoff/.venv/bin/python tests/fuzz/sqlite_fuzzer.py
 ```
-Outputs verified coverage and zero-divergence stats to `bench/fuzz_coverage_results.json`.
+
+## Contributing New Grammar Categories or Oracles
+1. Add new query generators to `tests/fuzz/sqlite_fuzzer.py` when adding support for new SQL constructs (e.g., window frames, JSON functions, date/time ops, or new backend plugins).
+2. Whenever the fuzzer uncovers a divergence:
+   - Fix the semantic lowering or fail-closed router rule in `src/compiler/ltap_router.cpp` (or the backend plugin).
+   - Add a minimal permanent regression test in `tests/test_sqlite_ltap.cpp`.
+   - Re-run `make fuzz` to verify **0 silent divergences** before opening a PR.
