@@ -39,3 +39,6 @@ paper/sqlite_ltap_paper.pdf
 *.db-wal
 *.db-shm
 .DS_Store
+
+dist/
+*.egg-info/

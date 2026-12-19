@@ -1,11 +1,12 @@
 """
-KairnDB Python Interface — Zero-ETL analytical acceleration for existing SQLite databases.
+KairnDB — 1-line drop-in analytical acceleration for existing SQLite databases.
 
-Connect directly to any existing SQLite `.db` file without migrating schemas or rewriting SQL:
-  - OLTP writes, transactions, DDL, and unsupported SQLite constructs run untouched in `sqlite3`.
-  - Analytical SELECT queries execute over decoupled, lock-free Apache Arrow snapshots via
-    Apache DataFusion (Substrait) or DuckDB, with automatic `PRAGMA data_version` freshness
-    checks and fail-closed fallback to Stock SQLite.
+Swap in:
+    import kairndb as sqlite3
+    conn = sqlite3.connect("my_existing_app.db")
+
+Swap out:
+    import sqlite3  # Your .db file stays 100% untouched standard SQLite!
 """
 from __future__ import annotations
 
@@ -13,6 +14,9 @@ import sqlite3
 from typing import Any, Literal
 
 import pyarrow as pa
+
+__version__ = "0.1.0"
+__all__ = ["connect", "KairnConnection", "KairnCursor", "__version__"]
 
 
 class KairnCursor:
@@ -34,6 +38,11 @@ class KairnCursor:
         row = self._rows[self._idx]
         self._idx += 1
         return row
+
+    def fetchmany(self, size: int = 1) -> list[tuple[Any, ...]]:
+        res = self._rows[self._idx : self._idx + size]
+        self._idx += len(res)
+        return res
 
     def __iter__(self):
         return iter(self.fetchall())
@@ -127,7 +136,6 @@ class KairnConnection:
             rows = cur.fetchall() if cur.description else []
             return KairnCursor(rows, cur.description)
 
-        # Auto-refresh snapshot if an external process or local write updated the SQLite DB
         cur_ver = self.sqlite.execute("PRAGMA data_version;").fetchone()[0]
         if cur_ver != self._data_version:
             self.sync()
@@ -151,14 +159,22 @@ class KairnConnection:
                 cur = self._duck_con.execute(sql)
                 return KairnCursor(cur.fetchall(), cur.description)
         except Exception:
-            # Fail-closed fallback to Stock SQLite WAL
             cur = self.sqlite.execute(sql)
             rows = cur.fetchall() if cur.description else []
             return KairnCursor(rows, cur.description)
 
+    def executemany(self, sql: str, seq_of_params: Any) -> Any:
+        return self.sqlite.executemany(sql, seq_of_params)
+
+    def cursor(self) -> Any:
+        return self.sqlite.cursor()
+
     def commit(self) -> None:
         self.sqlite.commit()
         self.sync()
+
+    def rollback(self) -> None:
+        self.sqlite.rollback()
 
     def close(self) -> None:
         if self._duck_con is not None:
@@ -179,4 +195,9 @@ def connect(
     min_olap_rows: int = 1000,
 ) -> KairnConnection:
     """Open an existing SQLite database with KairnDB analytical acceleration."""
-    return KairnConnection(db_path=db_path, backend=backend, tables=tables, min_olap_rows=min_olap_rows)
+    return KairnConnection(
+        db_path=db_path,
+        backend=backend,
+        tables=tables,
+        min_olap_rows=min_olap_rows,
+    )

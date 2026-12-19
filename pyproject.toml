@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kairndb"
+version = "0.1.0"
+description = "KairnDB: 1-line drop-in zero-ETL columnar analytics and modular Substrait HTAP for existing SQLite databases"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Keshav Singh" }]
+keywords = ["sqlite", "olap", "htap", "substrait", "arrow", "datafusion", "duckdb", "embedded-database"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "pyarrow>=16.0",
+    "datafusion>=43.0",
+]
+
+[project.optional-dependencies]
+duckdb = ["duckdb>=1.1"]
+all = ["duckdb>=1.1"]
+dev = ["pytest>=8.0", "duckdb>=1.1"]
+
+[project.urls]
+Homepage = "https://shaginhekvs.github.io/kairnsdb/"
+Documentation = "https://shaginhekvs.github.io/kairnsdb/#docs"
+Repository = "https://github.com/shaginhekvs/kairnsdb"
+Issues = "https://github.com/shaginhekvs/kairnsdb/issues"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["kairndb*"]

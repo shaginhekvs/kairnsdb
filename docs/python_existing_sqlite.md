@@ -30,13 +30,11 @@ Because KairnDB never modifies your SQLite `.db` file format and exposes a DB-AP
 - **Zero lock-in**: Removing KairnDB (reverting `import kairndb as sqlite3` back to `import sqlite3`, or relinking stock `libsqlite3` in C/C++) leaves your database 100% readable by every SQLite CLI, ORM, and backup tool.
 - **Coexists with unmodified apps**: Other processes using stock `sqlite3` can continue reading/writing the same `.db` file; KairnDB checks `PRAGMA data_version` and refreshes automatically.
 
-## 1. Install Dependencies
+## 1. Install from PyPI
 
 ```bash
-git clone https://github.com/shaginhekvs/kairnsdb.git
-cd kairnsdb
-pip install pyarrow datafusion duckdb
-export PYTHONPATH="$PWD/python:$PYTHONPATH"
+pip install kairndb            # DataFusion Substrait backend included
+pip install "kairndb[duckdb]"  # Optional: also install DuckDB backend
 ```
 
 ## 2. Explicit Backend Selection (Optional)

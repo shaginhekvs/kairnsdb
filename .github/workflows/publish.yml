@@ -1,0 +1,58 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & verify sdist and wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check dist/*
+      - name: Smoke-test installed wheel (1-line SQLite swap-in/out)
+        run: |
+          pip install dist/kairndb-*.whl duckdb
+          python -c "
+          import os, sqlite3 as stock, kairndb as sqlite3
+          db = '/tmp/ci_kairndb.db'
+          c = stock.connect(db)
+          c.execute('CREATE TABLE t (id INT, cat TEXT, amt REAL)')
+          c.executemany('INSERT INTO t VALUES (?, ?, ?)', [(i, f'c{i%4}', float(i%50)) for i in range(1500)])
+          c.commit(); c.close()
+          for backend in ('datafusion', 'duckdb'):
+              with sqlite3.connect(db, backend=backend) as conn:
+                  rows = conn.execute('SELECT cat, COUNT(*), SUM(amt) FROM t GROUP BY cat ORDER BY cat').fetchall()
+                  assert len(rows) == 4 and sum(r[1] for r in rows) == 1500
+          print('Wheel smoke test PASSED!')
+          "
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-packages
+          path: dist/*
+
+  publish:
+    name: Publish kairndb to PyPI
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/kairndb
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-packages
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

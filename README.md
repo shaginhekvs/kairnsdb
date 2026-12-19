@@ -19,7 +19,7 @@ KairnDB accelerates analytical queries (OLAP) directly behind SQLite's standard 
 
 ## Swap In in 1 Line (Swap Out in 1 Line)
 
-Keep your existing `.db` file, schema, and SQL queries untouched:
+Install from PyPI (`pip install kairndb`) and keep your existing `.db` file, schema, and SQL queries untouched:
 
 ```diff
 - import sqlite3
