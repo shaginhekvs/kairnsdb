@@ -17,6 +17,28 @@ KairnDB accelerates analytical queries (OLAP) directly behind SQLite's standard 
 
 > **Why "KairnDB"?** A *cairn* is a stacked stone trail marker built rock-by-rock—evoking both KairnDB's layered, immutable columnar segments (L0 Arrow deltas compacted into BitPacked L1 segments) and its role as a lightweight, durable wayfinder routing SQL queries cleanly between SQLite's OLTP engine and swappable analytical or accelerator backends.
 
+## Swap In in 1 Line (Swap Out in 1 Line)
+
+Keep your existing `.db` file, schema, and SQL queries untouched:
+
+```diff
+- import sqlite3
++ import kairndb as sqlite3   # 1-line swap-in — revert anytime, zero lock-in!
+
+  conn = sqlite3.connect("my_existing_app.db")
+  rows = conn.execute("SELECT category, COUNT(*), SUM(amount) FROM orders GROUP BY category").fetchall()
+```
+
+### Prebuilt Binary (Apple Silicon `macOS arm64`)
+
+Download the ready-to-use **6.4 MB** prebuilt bundle (`libsqlite_ltap.a`, 87 KB `libkairn_micro.dylib`, 13.5 MB `libltap_datafusion.dylib`, `libltap_duckdb.dylib`, `libltap_metal_simd.dylib`, headers, and `python/kairndb.py`):
+
+```bash
+curl -LO https://github.com/shaginhekvs/kairnsdb/releases/download/v0.1.0/kairndb-v0.1.0-macos-arm64.tar.gz
+tar -xzf kairndb-v0.1.0-macos-arm64.tar.gz
+```
+*(Linux/Windows builds coming soon—or build from source via `make build`.)*
+
 ![KairnDB Two-Plane Architecture](paper/figures/fig_architecture.png)
 
 ## Key Highlights (Apple M1 Pro, 16 GB UMA)

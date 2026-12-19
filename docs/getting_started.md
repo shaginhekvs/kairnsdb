@@ -2,7 +2,16 @@
 
 Get KairnDB running on your machine in under 2 minutes. You keep your existing SQLite database file, schema, and SQL queries—KairnDB handles zero-ETL columnar mirroring and vectorized execution behind SQLite's C-API.
 
-## 1. Clone & Build
+## 1. Option A: Download Prebuilt Binary (Apple Silicon `macOS arm64`)
+
+Skip compiling — download the **6.4 MB** prebuilt `v0.1.0` bundle containing `libsqlite_ltap.a`, **87 KB** `libkairn_micro.dylib`, **13.5 MB** `libltap_datafusion.dylib`, `libltap_duckdb.dylib`, `libltap_metal_simd.dylib`, all headers, and `python/kairndb.py`:
+
+```bash
+curl -LO https://github.com/shaginhekvs/kairnsdb/releases/download/v0.1.0/kairndb-v0.1.0-macos-arm64.tar.gz
+tar -xzf kairndb-v0.1.0-macos-arm64.tar.gz
+```
+
+## 1. Option B: Clone & Build from Source
 
 ```bash
 git clone https://github.com/shaginhekvs/kairnsdb.git
