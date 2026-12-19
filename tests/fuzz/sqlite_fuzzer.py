@@ -11,7 +11,7 @@ Verifies:
   4. SQLancer TLP & NoREC invariants
   5. Transactional SAVEPOINT / ROLLBACK TO interleavings
 
-Writes verified report to /Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/fuzz_coverage_results.json
+Writes verified report to /Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/fuzz_coverage_results.json
 """
 
 import json
@@ -29,7 +29,7 @@ from datafusion import substrait as dfs
 import duckdb
 import pyarrow as pa
 
-ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap")
+ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb")
 OUT_JSON = ROOT / "bench/fuzz_coverage_results.json"
 
 

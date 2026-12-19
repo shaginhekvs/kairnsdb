@@ -17,7 +17,7 @@ analytical SQL queries comparing:
   3. Kairn Plane 2 (DataFusion Substrait)
   4. Kairn Plane 2 (DuckDB Arrow)
 
-Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/nsys_trace_results.json
+Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/nsys_trace_results.json
 """
 
 import json
@@ -34,7 +34,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap")
+ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb")
 DATA_DIR = ROOT / "bench/engine-bakeoff/data_nsys_synth"
 SQLITE_DB = DATA_DIR / "llm_train_trace.sqlite"
 OUT_JSON = ROOT / "bench/nsys_trace_results.json"

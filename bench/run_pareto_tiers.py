@@ -7,7 +7,7 @@ Measures verified 3-axis Pareto metrics (Binary Size MB, Peak RSS MB, Cold-Start
   Tier 3: DuckDB 2.0 C++ C-ABI Plugin (libltap_duckdb + libduckdb)
   Tier 4: Hybrid Adaptive Tier (Kairn-Micro compiled-in + lazy dlopen DataFusion)
 
-Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/pareto_tiers_results.json
+Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/pareto_tiers_results.json
 """
 
 import ctypes
@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap")
+ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb")
 BUILD = ROOT / "build"
 BENCH = ROOT / "bench"
 OUT_JSON = BENCH / "pareto_tiers_results.json"

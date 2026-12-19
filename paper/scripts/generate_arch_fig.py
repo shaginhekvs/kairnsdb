@@ -11,7 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, Circle
 
-FIG_DIR = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/paper/figures")
+FIG_DIR = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb/paper/figures")
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
 fig, ax = plt.subplots(figsize=(10.8, 5.2))

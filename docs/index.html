@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>KairnDB — Making SQLite Great Again for Analytics &amp; HTAP</title>
+<link rel="icon" type="image/svg+xml" href="assets/kairndb-logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #070B14;
+    --bg-elev: #0D1322;
+    --bg-card: #111827;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-bright: rgba(56, 189, 248, 0.35);
+    --text: #F8FAFC;
+    --text-muted: #94A3B8;
+    --accent: #38BDF8;
+    --accent-2: #818CF8;
+    --green: #34D399;
+    --grad: linear-gradient(135deg, #38BDF8 0%, #6366F1 55%, #A855F7 100%);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Subtle top glow */
+  .hero-glow {
+    position: fixed; top: -180px; left: 50%; transform: translateX(-50%);
+    width: 900px; height: 420px; pointer-events: none; z-index: 0;
+    background: radial-gradient(ellipse at center, rgba(56, 189, 248, 0.14), rgba(99, 102, 241, 0.08) 45%, transparent 72%);
+  }
+
+  /* Navbar */
+  nav {
+    position: sticky; top: 0; z-index: 50;
+    backdrop-filter: blur(14px);
+    background: rgba(7, 11, 20, 0.78);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner {
+    max-width: 1180px; margin: 0 auto; padding: 0.85rem 1.5rem;
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 0.65rem;
+    font-weight: 800; font-size: 1.15rem; color: var(--text); letter-spacing: -0.02em;
+  }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--border); }
+  .nav-links { display: flex; align-items: center; gap: 1.5rem; font-size: 0.92rem; font-weight: 500; }
+  .nav-links a { color: var(--text-muted); transition: color 0.15s; }
+  .nav-links a:hover { color: var(--text); text-decoration: none; }
+  .nav-cta {
+    background: var(--grad); color: #06101F !important; font-weight: 700 !important;
+    padding: 0.45rem 0.95rem; border-radius: 8px; font-size: 0.86rem;
+  }
+  .nav-cta:hover { opacity: 0.92; }
+
+  /* Container */
+  .container { max-width: 1180px; margin: 0 auto; padding: 0 1.5rem; position: relative; z-index: 1; }
+
+  /* Hero */
+  .hero {
+    padding: 4.5rem 0 3.5rem;
+    display: grid; grid-template-columns: 1.08fr 0.92fr; gap: 2.5rem; align-items: center;
+  }
+  @media (max-width: 920px) { .hero { grid-template-columns: 1fr; padding: 3rem 0 2rem; } }
+  .pill {
+    display: inline-flex; align-items: center; gap: 0.5rem;
+    padding: 0.32rem 0.8rem; border-radius: 999px; font-size: 0.8rem; font-weight: 600;
+    background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3);
+    color: #7DD3FC; margin-bottom: 1.25rem;
+  }
+  .pill-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  h1 {
+    font-size: clamp(2.25rem, 4.2vw, 3.45rem);
+    line-height: 1.08; letter-spacing: -0.035em; font-weight: 800; margin: 0 0 1.15rem;
+  }
+  .grad-text { background: var(--grad); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .hero-sub { font-size: 1.08rem; color: var(--text-muted); margin: 0 0 1.8rem; max-width: 560px; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 0.85rem; align-items: center; }
+  .btn-primary {
+    background: var(--grad); color: #06101F; font-weight: 700; padding: 0.72rem 1.35rem;
+    border-radius: 10px; font-size: 0.95rem; display: inline-flex; align-items: center; gap: 0.45rem;
+    box-shadow: 0 8px 28px rgba(56, 189, 248, 0.24); transition: transform 0.15s;
+  }
+  .btn-primary:hover { transform: translateY(-1px); text-decoration: none; }
+  .btn-secondary {
+    background: var(--bg-card); color: var(--text); font-weight: 600; padding: 0.72rem 1.25rem;
+    border-radius: 10px; font-size: 0.95rem; border: 1px solid var(--border);
+    display: inline-flex; align-items: center; gap: 0.45rem; transition: border-color 0.15s;
+  }
+  .btn-secondary:hover { border-color: var(--border-bright); text-decoration: none; }
+
+  /* Interactive Code Card (DeepEval style) */
+  .code-window {
+    background: #0A0F1D; border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  }
+  .code-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0.65rem 0.9rem; background: #0E1526; border-bottom: 1px solid var(--border);
+    gap: 0.5rem; flex-wrap: wrap;
+  }
+  .dots { display: flex; gap: 6px; }
+  .dots span { width: 10px; height: 10px; border-radius: 50%; background: #334155; }
+  .dots span:nth-child(1) { background: #EF4444; }
+  .dots span:nth-child(2) { background: #F59E0B; }
+  .dots span:nth-child(3) { background: #10B981; }
+  .code-tabs { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+  .code-tab {
+    background: transparent; border: 1px solid transparent; color: var(--text-muted);
+    font-family: 'Inter', sans-serif; font-size: 0.76rem; font-weight: 600;
+    padding: 0.28rem 0.62rem; border-radius: 6px; cursor: pointer;
+  }
+  .code-tab.active {
+    background: rgba(56, 189, 248, 0.14); color: #7DD3FC; border-color: rgba(56, 189, 248, 0.35);
+  }
+  .code-body {
+    margin: 0; padding: 1.1rem 1.2rem; overflow-x: auto;
+    font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; line-height: 1.62; color: #E2E8F0;
+    min-height: 270px;
+  }
+  .kw { color: #C084FC; }
+  .str { color: #34D399; }
+  .cmt { color: #64748B; }
+  .fn { color: #38BDF8; }
+  .num { color: #FBBF24; }
+
+  /* KPI Strip */
+  .kpi-strip {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 1rem; margin: 1.5rem 0 4rem;
+  }
+  @media (max-width: 900px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
+  .kpi-card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px;
+    padding: 1.15rem 1.1rem; text-align: left;
+  }
+  .kpi-val { font-size: 1.7rem; font-weight: 800; letter-spacing: -0.03em; background: var(--grad); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .kpi-lbl { font-size: 0.82rem; color: var(--text-muted); margin-top: 0.2rem; line-height: 1.35; }
+
+  /* Section Titles */
+  .sec-head { text-align: center; max-width: 720px; margin: 0 auto 2.5rem; }
+  .sec-eyebrow { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.12em; color: var(--accent); font-weight: 700; margin-bottom: 0.5rem; }
+  h2 { font-size: clamp(1.65rem, 3vw, 2.3rem); letter-spacing: -0.03em; margin: 0 0 0.75rem; font-weight: 800; }
+  .sec-sub { color: var(--text-muted); margin: 0; font-size: 1rem; }
+
+  /* Bento Enhancements Grid */
+  .bento {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.15rem; margin-bottom: 4.5rem;
+  }
+  @media (max-width: 900px) { .bento { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 14px;
+    padding: 1.45rem; transition: border-color 0.18s, transform 0.18s;
+  }
+  .card:hover { border-color: var(--border-bright); transform: translateY(-2px); }
+  .card-tag {
+    display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; padding: 0.2rem 0.55rem; border-radius: 6px;
+    background: rgba(99, 102, 241, 0.16); color: #A5B4FC; margin-bottom: 0.75rem;
+  }
+  .card h3 { margin: 0 0 0.5rem; font-size: 1.1rem; font-weight: 700; }
+  .card p { margin: 0; color: var(--text-muted); font-size: 0.92rem; }
+
+  /* Visual Benchmarks Gallery */
+  .gallery-tabs {
+    display: flex; justify-content: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1.4rem;
+  }
+  .g-tab {
+    background: var(--bg-elev); border: 1px solid var(--border); color: var(--text-muted);
+    padding: 0.5rem 1rem; border-radius: 8px; font-weight: 600; font-size: 0.86rem; cursor: pointer;
+  }
+  .g-tab.active { background: rgba(56, 189, 248, 0.15); border-color: var(--accent); color: var(--text); }
+  .gallery-frame {
+    background: #FFFFFF; border-radius: 14px; padding: 1.25rem;
+    border: 1px solid var(--border); margin-bottom: 1rem; text-align: center;
+  }
+  .gallery-frame img { max-width: 100%; height: auto; border-radius: 6px; display: block; margin: 0 auto; }
+  .gallery-cap {
+    color: var(--text-muted); font-size: 0.92rem; text-align: center; max-width: 820px; margin: 0 auto 4.5rem;
+  }
+
+  /* Interactive Docs Portal */
+  .docs-shell {
+    display: grid; grid-template-columns: 240px 1fr; gap: 1.5rem;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 16px;
+    overflow: hidden; margin-bottom: 4.5rem; min-height: 540px;
+  }
+  @media (max-width: 820px) { .docs-shell { grid-template-columns: 1fr; } }
+  .docs-nav {
+    background: #0A0F1D; border-right: 1px solid var(--border); padding: 1.25rem 0.85rem;
+  }
+  .docs-nav-title {
+    font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.1em; color: #64748B;
+    font-weight: 700; padding: 0 0.65rem 0.6rem;
+  }
+  .doc-btn {
+    width: 100%; text-align: left; background: transparent; border: none;
+    color: var(--text-muted); padding: 0.55rem 0.75rem; border-radius: 8px;
+    font-family: 'Inter', sans-serif; font-size: 0.88rem; font-weight: 500;
+    cursor: pointer; display: block; margin-bottom: 0.2rem;
+  }
+  .doc-btn:hover { background: rgba(148, 163, 184, 0.08); color: var(--text); }
+  .doc-btn.active { background: rgba(56, 189, 248, 0.14); color: #7DD3FC; font-weight: 600; }
+  .docs-content {
+    padding: 2rem 2.2rem; overflow-x: auto; max-height: 760px; overflow-y: auto;
+  }
+  .docs-content h1 { font-size: 1.75rem; margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 0.5rem; }
+  .docs-content h2 { font-size: 1.25rem; margin-top: 1.6rem; text-align: left; }
+  .docs-content h3 { font-size: 1.02rem; color: #7DD3FC; margin-top: 1.2rem; }
+  .docs-content p, .docs-content li { color: #CBD5E1; font-size: 0.94rem; }
+  .docs-content code {
+    font-family: 'JetBrains Mono', monospace; font-size: 0.84em;
+    background: rgba(148, 163, 184, 0.14); padding: 0.12em 0.35em; border-radius: 4px; color: #E0F2FE;
+  }
+  .docs-content pre {
+    background: #070B14; border: 1px solid var(--border); border-radius: 10px;
+    padding: 1rem 1.15rem; overflow-x: auto;
+  }
+  .docs-content pre code { background: none; padding: 0; font-size: 0.82rem; color: #E2E8F0; }
+  .docs-content table { width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: 0.86rem; }
+  .docs-content th, .docs-content td { border-bottom: 1px solid var(--border); padding: 0.55rem 0.7rem; text-align: left; }
+  .docs-content th { color: var(--text); background: rgba(148, 163, 184, 0.08); }
+  .docs-content img { max-width: 100%; background: #fff; border-radius: 8px; padding: 0.5rem; margin: 0.8rem 0; }
+
+  /* Footer */
+  footer {
+    border-top: 1px solid var(--border); padding: 2.2rem 0; text-align: center;
+    color: var(--text-muted); font-size: 0.86rem;
+  }
+</style>
+</head>
+<body>
+<div class="hero-glow"></div>
+
+<nav>
+  <div class="nav-inner">
+    <a class="brand" href="#">
+      <img src="assets/kairndb-logo.jpg" alt="KairnDB Logo">
+      <span>KairnDB</span>
+    </a>
+    <div class="nav-links">
+      <a href="#enhancements">Enhancements</a>
+      <a href="#benchmarks">Benchmarks</a>
+      <a href="#docs">Docs &amp; Guides</a>
+      <a href="assets/kairndb_paper.pdf" target="_blank">Paper (PDF)</a>
+      <a class="nav-cta" href="https://github.com/shaginhekvs/kairnsdb" target="_blank">GitHub &rarr;</a>
+    </div>
+  </div>
+</nav>
+
+<main class="container">
+  <!-- Hero -->
+  <section class="hero">
+    <div>
+      <div class="pill"><span class="pill-dot"></span> Zero-ETL &middot; Substrait + Arrow C-ABI &middot; CPU / GPU / NPU</div>
+      <h1>Making <span class="grad-text">SQLite Great Again</span> for Analytics &amp; HTAP.</h1>
+      <p class="hero-sub">
+        KairnDB preserves SQLite's SQL layer, single-file durability, and microsecond WAL OLTP while decoupling analytical queries to swappable CPU, GPU, and NPU backends&mdash;with <strong>zero WAL read-mark bloat</strong> and <strong>0 silent divergences</strong>.
+      </p>
+      <div class="cta-row">
+        <a class="btn-primary" href="#docs" onclick="loadDoc('getting_started')">Get Started &rarr;</a>
+        <a class="btn-secondary" href="assets/kairndb_paper.pdf" target="_blank">Read Research Paper</a>
+        <a class="btn-secondary" href="https://github.com/shaginhekvs/kairnsdb" target="_blank">Star on GitHub</a>
+      </div>
+    </div>
+
+    <div class="code-window">
+      <div class="code-header">
+        <div class="dots"><span></span><span></span><span></span></div>
+        <div class="code-tabs">
+          <button class="code-tab active" onclick="showSnippet(0, this)">C++ Drop-In</button>
+          <button class="code-tab" onclick="showSnippet(1, this)">Swap Backend</button>
+          <button class="code-tab" onclick="showSnippet(2, this)">nsys Trace</button>
+          <button class="code-tab" onclick="showSnippet(3, this)">Raspberry Pi</button>
+        </div>
+      </div>
+      <pre class="code-body" id="hero-code"></pre>
+    </div>
+  </section>
+
+  <!-- KPI Strip -->
+  <section class="kpi-strip">
+    <div class="kpi-card">
+      <div class="kpi-val">24.8&times;&ndash;47.0&times;</div>
+      <div class="kpi-lbl">Geomean OLAP speedup across TPC-H (SF=0.25 &amp; SF=1) and CH-benCHmark</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-val">15.0&times; OLTP</div>
+      <div class="kpi-lbl">Higher TPC-C TPS &amp; 280&times;&ndash;2,054&times; smaller WAL under CH-benCHmark HTAP</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-val">301.7&times;</div>
+      <div class="kpi-lbl">Peak speedup on 5M-kernel NVIDIA <code>nsys</code> SQLite GPU profiling traces</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-val">87 KB</div>
+      <div class="kpi-lbl">Stripped <code>KairnDB-Micro</code> binary (0.44 ms init, 44.2 MB RSS for edge/RPi)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-val">100% / 0</div>
+      <div class="kpi-lbl">Analytical SQL coverage &amp; 0 silent divergences on 6,000-query fuzzer</div>
+    </div>
+  </section>
+
+  <!-- Key Enhancements -->
+  <section id="enhancements">
+    <div class="sec-head">
+      <div class="sec-eyebrow">Key Enhancements</div>
+      <h2>Built for real SQLite apps, not toy benchmarks</h2>
+      <p class="sec-sub">Named after a <em>cairn</em>&mdash;a stacked stone trail marker&mdash;KairnDB layers immutable columnar segments over SQLite's OLTP stone and routes queries cleanly across heterogeneous compute.</p>
+    </div>
+
+    <div class="bento">
+      <div class="card">
+        <span class="card-tag">Plane 1 &middot; Storage</span>
+        <h3>Zero WAL Read-Mark Starvation</h3>
+        <p>Post-WAL savepoint-safe CDC streams committed deltas into a lock-free columnar tier backed by Epoch-Based Reclamation (EBR). Analytical scans never pin SQLite WAL read-marks, eliminating 1 GB+ WAL bloat.</p>
+      </div>
+      <div class="card">
+        <span class="card-tag">Plane 2 &middot; C-ABI</span>
+        <h3>Swappable CPU, GPU &amp; NPU Backends</h3>
+        <p>Pure C-ABI (<code>OlapEngineVTable</code>) exchanges Substrait plans and zero-copy Arrow streams across Rust DataFusion, C++ DuckDB, 87 KB <code>KairnDB-Micro</code>, Apple Metal UMA, and future CUDA/Vulkan/NPU plugins.</p>
+      </div>
+      <div class="card">
+        <span class="card-tag">DuckDB 2.0</span>
+        <h3>26.08&times; Faster Zero-Copy Arrow Scan</h3>
+        <p>Replaced row-by-row appender materialization with a DuckDB replacement scan (<code>kairn_arrow_scan</code> + <code>projection_pushdown</code> + <code>duckdb_data_chunk_from_arrow</code>), hitting <strong>249.3&times;</strong> on <code>COUNT(*)</code>.</p>
+      </div>
+      <div class="card">
+        <span class="card-tag">Optional Apple Silicon</span>
+        <h3>106.6 GB/s Persistent Metal UMA</h3>
+        <p>Caching persistent <code>MTLBuffer</code> handles on 16 KB-aligned L1 segments eliminates per-call IOKit pinning: <strong>2.30&times;</strong> over ARM NEON on FP32, <strong>4.63&times;</strong> on exact <code>INT64</code> decimals, and <strong>1.63&times;</strong> on radix <code>GROUP BY</code>.</p>
+      </div>
+      <div class="card">
+        <span class="card-tag">Correctness</span>
+        <h3>3-Tier Dynamic Typing &amp; TLA+ Verified</h3>
+        <p>Per-segment 5-bit storage-class masks, SQLite semantic lowering, and fail-closed routing guarantee <strong>0 silent divergences</strong> across 6,000 fuzzed queries + TLP/NoREC oracles and 195,874 TLC states.</p>
+      </div>
+      <div class="card">
+        <span class="card-tag">Edge &amp; Embedded</span>
+        <h3>87 KB Micro-Engine + Lazy Hybrid</h3>
+        <p>Ship <code>KairnDB-Micro</code> compiled-in for instant 0.44 ms edge aggregations under 45 MB RAM, and lazily <code>dlopen</code> 13.5 MB <code>DataFusion-Lite</code> (&minus;81.9% stripped) only for complex joins or windows.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Visual Benchmarks -->
+  <section id="benchmarks">
+    <div class="sec-head">
+      <div class="sec-eyebrow">Empirical Evaluation</div>
+      <h2>Architecture &amp; Verified Benchmarks</h2>
+      <p class="sec-sub">Every chart is generated directly from reproducible JSON logs in <code>bench/</code> on Apple M1 Pro (16 GB UMA).</p>
+    </div>
+
+    <div class="gallery-tabs">
+      <button class="g-tab active" onclick="showFig(0, this)">Two-Plane Architecture</button>
+      <button class="g-tab" onclick="showFig(1, this)">OLAP Speedup &amp; Coverage</button>
+      <button class="g-tab" onclick="showFig(2, this)">HTAP Concurrency &amp; WAL</button>
+      <button class="g-tab" onclick="showFig(3, this)">Persistent Metal UMA &amp; Allocator</button>
+      <button class="g-tab" onclick="showFig(4, this)">Embedded Pareto Frontier</button>
+    </div>
+    <div class="gallery-frame">
+      <img id="fig-img" src="assets/fig_architecture.png" alt="KairnDB Architecture">
+    </div>
+    <p class="gallery-cap" id="fig-cap"></p>
+  </section>
+
+  <!-- Interactive Docs & Guides Portal -->
+  <section id="docs">
+    <div class="sec-head">
+      <div class="sec-eyebrow">Documentation</div>
+      <h2>Getting Started, Guides &amp; Deep Dives</h2>
+      <p class="sec-sub">Browse the full Markdown documentation directly here, or read the source files in <code>docs/</code>.</p>
+    </div>
+
+    <div class="docs-shell">
+      <aside class="docs-nav">
+        <div class="docs-nav-title">Start Here</div>
+        <button class="doc-btn active" data-doc="getting_started" onclick="loadDoc('getting_started', this)">Getting Started</button>
+        <button class="doc-btn" data-doc="guides" onclick="loadDoc('guides', this)">Practical Guides</button>
+        <button class="doc-btn" data-doc="README" onclick="loadDoc('README', this)">Overview &amp; Highlights</button>
+        <div class="docs-nav-title" style="margin-top: 1rem;">Deep Dives</div>
+        <button class="doc-btn" data-doc="architecture" onclick="loadDoc('architecture', this)">Two-Plane Architecture</button>
+        <button class="doc-btn" data-doc="gpu_execution" onclick="loadDoc('gpu_execution', this)">GPU, SIMD &amp; Accelerators</button>
+        <button class="doc-btn" data-doc="embedded_edge" onclick="loadDoc('embedded_edge', this)">Embedded &amp; Raspberry Pi</button>
+        <div class="docs-nav-title" style="margin-top: 1rem;">Reference</div>
+        <button class="doc-btn" data-doc="DEVELOPMENT" onclick="loadDoc('DEVELOPMENT', this)">Development &amp; Plugins</button>
+        <button class="doc-btn" data-doc="glossary" onclick="loadDoc('glossary', this)">Glossary</button>
+      </aside>
+      <article class="docs-content" id="doc-viewer">Loading documentation...</article>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="container">
+    <strong>KairnDB</strong> &middot; Created by Keshav Singh &middot;
+    <a href="https://github.com/shaginhekvs/kairnsdb" target="_blank">GitHub Repository</a> &middot;
+    <a href="assets/kairndb_paper.pdf" target="_blank">Research Paper (PDF)</a>
+  </div>
+</footer>
+
+<script>
+const SNIPPETS = [
+`<span class="cmt">// 1. Attach KairnDB to any SQLite WAL database</span>
+<span class="kw">auto</span> store = std::make_shared&lt;ltap::<span class="fn">LtapStore</span>&gt;(<span class="num">256ULL</span> * <span class="num">1024</span> * <span class="num">1024</span>);
+ltap::<span class="fn">LtapConnection</span> conn(<span class="str">"app.db"</span>, store);
+conn.<span class="fn">open</span>();
+conn.<span class="fn">sync_existing_tables</span>();  <span class="cmt">// Zero-ETL columnar snapshot</span>
+
+<span class="cmt">// 2. Load any Plane 2 engine via dlopen</span>
+conn.<span class="fn">load_plugin</span>(<span class="str">"./build/libltap_duckdb.dylib"</span>, <span class="str">"{}"</span>, err);
+
+<span class="cmt">// 3. Run standard SQLite SQL — OLAP runs lock-free, 0 WAL read-marks!</span>
+<span class="kw">auto</span> st = conn.<span class="fn">prepare</span>(
+  <span class="str">"SELECT cat, SUM(price * qty) FROM items GROUP BY cat ORDER BY 2 DESC"</span>);`,
+
+`<span class="cmt">// Swap backends at runtime with ZERO SQL or schema changes:</span>
+
+<span class="cmt">// Option A: Rust DataFusion (34/34 Substrait, 13.5 MB stripped)</span>
+conn.<span class="fn">load_plugin</span>(<span class="str">"plugins/datafusion/.../libltap_datafusion.dylib"</span>, <span class="str">"{}"</span>, err);
+
+<span class="cmt">// Option B: DuckDB 2.0 Zero-Copy Arrow Replacement Scan (26.1x vs appender)</span>
+conn.<span class="fn">load_plugin</span>(<span class="str">"build/libltap_duckdb.dylib"</span>, <span class="str">"{}"</span>, err);
+
+<span class="cmt">// Option C: KairnDB-Micro (87 KB stripped, 0.44 ms init, 0 deps)</span>
+conn.<span class="fn">load_plugin</span>(<span class="str">"build/libkairn_micro.dylib"</span>, <span class="str">"{}"</span>, err);`,
+
+`<span class="cmt"># Accelerate 5M-kernel NVIDIA Nsight Systems (nsys) SQLite traces</span>
+<span class="cmt"># Exact same nsys stats SQL — zero schema changes!</span>
+
+$ python bench/bench_nsys_trace.py
+
+<span class="fn">cuda_gpu_kern_sum</span>     | SQLite: <span class="num">6,101.3 ms</span> | KairnDB-DuckDB: <span class="str">20.22 ms (301.7x)</span>
+<span class="fn">cuda_gpu_kern_by_strm</span> | SQLite: <span class="num">7,260.8 ms</span> | KairnDB-DuckDB: <span class="str">32.66 ms (222.3x)</span>
+<span class="fn">gpu_occupancy_heavy</span>   | SQLite: <span class="num">1,508.7 ms</span> | KairnDB-DuckDB: <span class="str">11.59 ms (130.2x)</span>
+<span class="fn">Geometric Mean</span>        | KairnDB-DF: <span class="str">83.1x</span>  | KairnDB-DuckDB: <span class="str">108.6x</span>  | Match=OK`,
+
+`<span class="cmt"># Cross-compile 87 KB KairnDB-Micro for 64-bit Raspberry Pi OS (aarch64)</span>
+$ cmake -B build-rpi -G Ninja \\
+    -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-rpi-aarch64.cmake \\
+    -DCMAKE_BUILD_TYPE=Release
+$ cmake --build build-rpi --target sqlite_ltap kairn_micro
+
+<span class="cmt"># Result: 87 KB stripped binary | 0.44 ms cold-start | 44.2 MB peak RSS</span>
+<span class="cmt"># Optionally pair with lazy 13.5 MB DataFusion-Lite for full 34/34 SQL!</span>`
+];
+
+function showSnippet(idx, btn) {
+  document.getElementById('hero-code').innerHTML = SNIPPETS[idx];
+  document.querySelectorAll('.code-tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+}
+showSnippet(0);
+
+const FIGS = [
+  {
+    src: 'assets/fig_architecture.png',
+    cap: 'Strict Two-Plane Architecture of KairnDB: SQLite C-API interception routes OLTP untouched to Stock SQLite while post-WAL CDC feeds Plane 1 page-aligned Arrow/BitPacked segments and Plane 2 swappable CPU/GPU/NPU plugins with zero WAL read-marks.'
+  },
+  {
+    src: 'assets/fig_olap_speedup.png',
+    cap: 'DataFusion Substrait passes 34/34 (100%) queries at 24.8x geomean OLAP speedup on TPC-H SF=0.25 (scaling to 34.3x-43.6x at SF=1 and 47.0x on CH-benCHmark).'
+  },
+  {
+    src: 'assets/fig_htap_concurrency.png',
+    cap: 'Decoupling OLAP from SQLite WAL read-marks eliminates 33.1x-2,054x WAL bloat and sustains 5.31x-15.0x higher OLTP throughput under 8 concurrent OLAP streams.'
+  },
+  {
+    src: 'assets/fig_hardware_roofline.png',
+    cap: 'Persistent L1 MTLBuffer pinning unlocks 106.6 GB/s on Apple M1 Pro UMA (2.30x over ARM NEON), exact INT64 decimal Metal kernels hit 4.63x, radix GROUP BY hits 1.63x, and Two-Tier BumpArena scales up to 7.9x.'
+  },
+  {
+    src: 'assets/fig_pareto_embedded.png',
+    cap: 'KairnDB-Micro (87 KB, 44.2 MB RSS, 0.44 ms init) and KairnDB-Hybrid (87 KB base + lazy 13.5 MB DataFusion-Lite) define the embedded Pareto frontier.'
+  }
+];
+
+function showFig(idx, btn) {
+  document.getElementById('fig-img').src = FIGS[idx].src;
+  document.getElementById('fig-cap').textContent = FIGS[idx].cap;
+  document.querySelectorAll('.g-tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+}
+showFig(0);
+
+// Minimal, clean Markdown-to-HTML renderer for docs/*.md
+function mdToHtml(md) {
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  let html = '';
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  let inCode = false, codeBuf = [], inList = false, inTable = false, tableRows = [];
+
+  const flushList = () => { if (inList) { html += '</ul>'; inList = false; } };
+  const flushTable = () => {
+    if (!inTable) return;
+    html += '<table><thead><tr>' + tableRows[0].map(c => '<th>' + inline(c) + '</th>').join('') + '</tr></thead><tbody>';
+    for (let i = 2; i < tableRows.length; i++) {
+      html += '<tr>' + tableRows[i].map(c => '<td>' + inline(c) + '</td>').join('') + '</tr>';
+    }
+    html += '</tbody></table>';
+    inTable = false; tableRows = [];
+  };
+  const inline = s => {
+    let t = esc(s);
+    t = t.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1">');
+    t = t.replace(/\[([^\]]+)\]\(([^)]+)\.md\)/g, '<a href="#docs" onclick="loadDoc(\'$2\'); return false;">$1</a>');
+    t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank">$1</a>');
+    t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
+    t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    t = t.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    return t;
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      flushList(); flushTable();
+      if (!inCode) { inCode = true; codeBuf = []; }
+      else { html += '<pre><code>' + esc(codeBuf.join('\n')) + '</code></pre>'; inCode = false; }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+      flushList();
+      inTable = true;
+      tableRows.push(line.trim().slice(1, -1).split('|').map(c => c.trim()));
+      continue;
+    } else {
+      flushTable();
+    }
+    if (line.trim() === '' || line.trim() === '---') {
+      flushList();
+      if (line.trim() === '---') html += '<hr style="border:0;border-top:1px solid var(--border);margin:1.5rem 0;">';
+      continue;
+    }
+    if (line.startsWith('### ')) { flushList(); html += '<h3>' + inline(line.slice(4)) + '</h3>'; continue; }
+    if (line.startsWith('## ')) { flushList(); html += '<h2>' + inline(line.slice(3)) + '</h2>'; continue; }
+    if (line.startsWith('# ')) { flushList(); html += '<h1>' + inline(line.slice(2)) + '</h1>'; continue; }
+    if (/^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += '<li>' + inline(line.replace(/^\s*([-*]|\d+\.)\s+/, '')) + '</li>';
+      continue;
+    }
+    flushList();
+    html += '<p>' + inline(line) + '</p>';
+  }
+  flushList(); flushTable();
+  return html;
+}
+
+async function loadDoc(name, btn) {
+  document.querySelectorAll('.doc-btn').forEach(b => {
+    b.classList.toggle('active', b.getAttribute('data-doc') === name);
+  });
+  const viewer = document.getElementById('doc-viewer');
+  try {
+    const res = await fetch(name + '.md');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const md = await res.text();
+    viewer.innerHTML = mdToHtml(md);
+    viewer.scrollTop = 0;
+  } catch (e) {
+    viewer.innerHTML = '<p>Open <code>docs/' + name + '.md</code> in the repository or serve <code>docs/</code> via GitHub Pages / <code>python3 -m http.server</code> to browse live Markdown docs.</p>';
+  }
+}
+loadDoc('getting_started');
+</script>
+</body>
+</html>

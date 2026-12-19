@@ -10,15 +10,15 @@
     },
     {
       "file": "paper/figures/fig_htap_concurrency.pdf",
-      "source": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/full_bench_results.json"
+      "source": "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/full_bench_results.json"
     },
     {
       "file": "paper/figures/fig_hardware_roofline.pdf",
-      "source": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/hardware_results.json"
+      "source": "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/hardware_results.json"
     },
     {
       "file": "paper/figures/fig_pareto_embedded.pdf",
-      "source": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/pareto_tiers_results.json"
+      "source": "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/pareto_tiers_results.json"
     }
   ]
 }

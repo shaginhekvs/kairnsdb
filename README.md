@@ -1,6 +1,17 @@
-# KairnDB
+<p align="center">
+  <img src="docs/assets/kairndb-logo.jpg" alt="KairnDB Logo" width="120" style="border-radius: 18px;" />
+</p>
 
-**Decoupled Zero-ETL Columnar Analytics and Modular Substrait Execution for Embedded SQLite HTAP**
+<h1 align="center">KairnDB</h1>
+
+<p align="center">
+  <strong>Making SQLite Great Again with Decoupled Columnar Analytics and Modular Substrait Execution</strong><br/>
+  <a href="https://shaginhekvs.github.io/kairnsdb/">Website &amp; Docs</a> &middot;
+  <a href="docs/getting_started.md">Getting Started</a> &middot;
+  <a href="docs/guides.md">Guides</a> &middot;
+  <a href="docs/architecture.md">Architecture</a> &middot;
+  <a href="paper/kairndb_paper.pdf">Research Paper (PDF)</a>
+</p>
 
 KairnDB accelerates analytical queries (OLAP) directly behind SQLite's standard SQL C-API while keeping SQLite's B-tree/WAL transactional engine (OLTP) untouched. By decoupling analytical reads from SQLite WAL read-marks across a strict two-plane architecture, KairnDB connects SQLite to any compatible CPU, GPU, or NPU backend—delivering **24.8×–47.0× geometric-mean OLAP speedup** across TPC-H (SF=0.25 & SF=1) and CH-benCHmark, **83.1×–108.6×** on 5M-kernel synthetic NVIDIA `nsys` GPU traces, **15.0× higher TPC-C OLTP throughput** under 8-stream CH-benCHmark HTAP, and an **87 KB stripped** Raspberry Pi-friendly micro-engine (**KairnDB-Micro** / **KairnDB-Hybrid**).
 

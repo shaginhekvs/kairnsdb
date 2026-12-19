@@ -22,7 +22,7 @@ import numpy as np
 import pyarrow as pa
 
 DB_PATH = "/tmp/kairn_ch_benchmark.db"
-OUT_JSON = "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/ch_benchmark_results.json"
+OUT_JSON = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/ch_benchmark_results.json"
 
 NUM_WAREHOUSES = 20          # 600,000 order_line rows, 60K orders, 60K customers, 200K stock
 NUM_ITEMS = 10_000

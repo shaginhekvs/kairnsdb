@@ -14,7 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap")
+ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb")
 FIG_DIR = ROOT / "paper/figures"
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 

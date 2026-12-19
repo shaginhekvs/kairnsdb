@@ -6,7 +6,7 @@ verifies 22/22 exact row-count & numerical parity across Kairn's Plane 2 Substra
 (DataFusion 55 Substrait roundtrip vs. DuckDB 2.0 Arrow) and compares warm-median latency
 against Stock SQLite WAL (with 20s timeout guard on slow SQLite queries).
 
-Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/tpch_sf1_results.json
+Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/tpch_sf1_results.json
 """
 
 import json
@@ -22,7 +22,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap")
+ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb")
 EXT_DIR = ROOT / "bench/engine-bakeoff/duckdb_ext"
 DATA_DIR = ROOT / "bench/engine-bakeoff/data_sf1"
 SQLITE_DB = DATA_DIR / "tpch_sf1.db"

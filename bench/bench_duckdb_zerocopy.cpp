@@ -60,10 +60,10 @@ static double run_query_median(LtapConnection& conn, const char* sql, int iters,
 int main(int argc, char** argv) {
   std::string plugin_path = (argc > 1)
       ? argv[1]
-      : "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/build/libltap_duckdb.dylib";
+      : "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/build/libltap_duckdb.dylib";
   std::string out_json = (argc > 2)
       ? argv[2]
-      : "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/duckdb_zerocopy_results.json";
+      : "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/duckdb_zerocopy_results.json";
 
   const int64_t kRows = 500'000;
   std::string db_path = "/tmp/kairn_duckdb_zc_bench.db";

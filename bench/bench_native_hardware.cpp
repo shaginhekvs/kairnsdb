@@ -40,7 +40,7 @@ using namespace ltap;
 int main(int argc, char** argv) {
   std::string out_json = (argc > 1)
       ? argv[1]
-      : "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/hardware_results.json";
+      : "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/hardware_results.json";
 
   MemoryPool pool(3ULL * 1024 * 1024 * 1024);
   std::vector<size_t> sizes = {100'000, 500'000, 1'000'000, 2'000'000,

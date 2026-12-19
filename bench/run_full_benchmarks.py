@@ -5,7 +5,7 @@ Full Empirical Benchmark & Differential Oracle Suite for SQLite-LTAP Paper:
   2. HTAP concurrency sweep (0, 1, 2, 4, 8 OLAP streams): OLTP p50/p99/p99.9, throughput, peak WAL size
   3. Pure-OLTP write-capture overhead ablation (0 hook vs row-capture hook vs async WAL-tailing)
 
-Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/full_bench_results.json
+Saves verified JSON to /Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/full_bench_results.json
 """
 
 import json
@@ -25,7 +25,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-BASE = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench")
+BASE = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench")
 DATA_DIR = BASE / "engine-bakeoff/data_sf025"
 EXT_DIR = BASE / "engine-bakeoff/duckdb_ext"
 OUT_JSON = BASE / "full_bench_results.json"

@@ -420,7 +420,7 @@ int main(int argc, char** argv) {
   test_savepoint_and_rollback_stack();
   test_end_to_end_plugin_swap(build_dir + "/libltap_duckdb.dylib", "duckdb");
 
-  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/plugins/datafusion/target/release/libltap_datafusion.dylib";
+  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/plugins/datafusion/target/release/libltap_datafusion.dylib";
   if (std::filesystem::exists(df_plugin)) {
     test_end_to_end_plugin_swap(df_plugin, "datafusion");
   }

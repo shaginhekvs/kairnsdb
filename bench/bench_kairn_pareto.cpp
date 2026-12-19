@@ -39,7 +39,7 @@ struct EvalRow {
 
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : "./build";
-  std::string out_json = (argc > 2) ? argv[2] : "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/pareto_micro_results.json";
+  std::string out_json = (argc > 2) ? argv[2] : "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/pareto_micro_results.json";
   std::string micro_path = build_dir + "/libkairn_micro.dylib";
 
   std::string db_path = "/tmp/kairn_micro_oracle.db";

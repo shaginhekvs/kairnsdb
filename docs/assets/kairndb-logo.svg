@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="KairnDB Logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="stoneTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="stoneMid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="stoneBot" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#3730A3"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="26" fill="url(#bg)"/>
+  <!-- Bottom cairn stone (SQLite OLTP / L1 Base) -->
+  <rect x="20" y="82" width="88" height="22" rx="11" fill="url(#stoneBot)" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1.5"/>
+  <!-- Luminous data-plane line 1 -->
+  <line x1="34" y1="77" x2="94" y2="77" stroke="#38BDF8" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.85"/>
+  <!-- Middle cairn stone (Plane 1 Columnar Arrow / EBR) -->
+  <rect x="30" y="51" width="68" height="21" rx="10.5" fill="url(#stoneMid)" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1.5"/>
+  <!-- Luminous data-plane line 2 -->
+  <line x1="44" y1="46" x2="84" y2="46" stroke="#A5B4FC" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.9"/>
+  <!-- Top cairn stone (Plane 2 Substrait / CPU-GPU-NPU) -->
+  <rect x="44" y="22" width="40" height="19" rx="9.5" fill="url(#stoneTop)" stroke="#E0F2FE" stroke-opacity="0.6" stroke-width="1.5"/>
+  <!-- Subtle highlight dots representing columnar vectors -->
+  <circle cx="42" cy="93" r="2.2" fill="#E0F2FE" opacity="0.85"/>
+  <circle cx="52" cy="93" r="2.2" fill="#E0F2FE" opacity="0.65"/>
+  <circle cx="62" cy="93" r="2.2" fill="#E0F2FE" opacity="0.45"/>
+</svg>

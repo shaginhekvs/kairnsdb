@@ -29,7 +29,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pyarrow.substrait as pa_substrait
 
-BASE_DIR = Path("/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/engine-bakeoff")
+BASE_DIR = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/engine-bakeoff")
 EXT_DIR = BASE_DIR / "duckdb_ext"
 DATA_DIR = BASE_DIR / "data_sf025"
 SQLITE_DB = DATA_DIR / "tpch_sf025.db"
