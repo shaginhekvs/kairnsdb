@@ -17,6 +17,7 @@ plugins/datafusion/target/
 __pycache__/
 *.pyc
 bench/engine-bakeoff/data_sf*/
+bench/engine-bakeoff/data_nsys_*/
 bench/engine-bakeoff/duckdb_ext/
 
 # TLA+ downloaded jar and state dumps

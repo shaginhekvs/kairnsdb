@@ -209,6 +209,31 @@ Tier 4: Kairn-Hybrid & \textbf{0.085\,MB*} & \textbf{0.44\,ms} & \textbf{44.2\,M
 \end{tabular}}
 \end{table}
 
+\subsection{Case Study: Accelerating GPU Profiling Traces (\texttt{nsys} Schema)}
+A prominent real-world consumer of embedded SQLite analytics is GPU performance profiling: NVIDIA Nsight Systems (\texttt{nsys}) exports execution traces into SQLite databases containing millions of hardware events—such as \texttt{CUPTI\_ACTIVITY\_KIND\_KERNEL} (CUDA kernel launches), \texttt{CUPTI\_ACTIVITY\_KIND\_MEMCPY} (host/device memory transfers), and \texttt{NVTX\_EVENTS} (user-annotated training ranges)—with kernel and range names dictionary-encoded via integer foreign keys into a \texttt{StringIds} lookup table. Built-in \texttt{nsys stats} reports execute star-schema \texttt{JOIN} and \texttt{GROUP BY} queries directly in SQLite, causing multi-second to multi-minute stalls on deep-learning traces.
+
+To evaluate \textsc{Kairn} on this workload, we generated a 203.8\,MB synthetic exact-schema \texttt{nsys} SQLite trace representing a multi-step LLM training run (5,000,000 CUDA kernels, 1,000,000 memcpy transfers, and 500,000 NVTX ranges; \texttt{bench/bench\_nsys\_trace.py}) and ran five official \texttt{nsys stats}-equivalent SQL queries (Table~\ref{tab:nsys}). Across all five reports, \textsc{Kairn} matched Stock SQLite's output rows identically while achieving \textbf{83.1$\times$} geometric-mean speedup with DataFusion Substrait and \textbf{108.6$\times$} with DuckDB Arrow. On \texttt{cuda\_gpu\_kern\_sum} (5M kernels joined with \texttt{StringIds}), even after adding an explicit index on \texttt{StringIds(id)} and running \texttt{ANALYZE}, Stock SQLite still required \textbf{6,101.3\,ms}, whereas \textsc{Kairn} finished in \textbf{40.98\,ms} (\textbf{148.9$\times$}) on DataFusion and \textbf{20.22\,ms} (\textbf{301.7$\times$}) on DuckDB without modifying a single line of SQL.
+
+\begin{table}[t]
+\centering
+\caption{Synthetic Nsight Systems (\texttt{nsys}) GPU Trace Case Study (203.8\,MB SQLite, 5M Kernels, 1M Memcpy, 500K NVTX; \texttt{bench/nsys\_trace\_results.json}).}
+\label{tab:nsys}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lrrr}
+\toprule
+\textbf{\texttt{nsys stats} Query} & \textbf{SQLite} & \textbf{Kairn-DF} & \textbf{Kairn-DuckDB} \\
+\midrule
+\texttt{cuda\_gpu\_kern\_sum} & 6,000.2\,ms & 40.98\,ms (\textbf{146.4$\times$}) & 20.22\,ms (\textbf{296.7$\times$}) \\
+\texttt{cuda\_gpu\_kern\_by\_stream} & 7,260.8\,ms & 55.62\,ms (\textbf{130.5$\times$}) & 32.66\,ms (\textbf{222.3$\times$}) \\
+\texttt{cuda\_gpu\_mem\_time\_sum} & 285.1\,ms & 4.16\,ms (\textbf{68.5$\times$}) & 6.21\,ms (\textbf{45.9$\times$}) \\
+\texttt{nvtx\_sum} & 219.1\,ms & 5.78\,ms (\textbf{37.9$\times$}) & 5.70\,ms (\textbf{38.4$\times$}) \\
+\texttt{gpu\_occupancy\_heavy\_kernels} & 1,508.7\,ms & 18.87\,ms (\textbf{80.0$\times$}) & 11.59\,ms (\textbf{130.2$\times$}) \\
+\midrule
+\textbf{Geometric Mean Speedup} & 1.0$\times$ & \textbf{83.1$\times$} & \textbf{108.6$\times$} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
 \section{Related Work}
 \paragraph{Embedded Analytical Engines.} DuckDB \citep{raasveldt2019duckdb}, Apache DataFusion \citep{lamb2024datafusion}, and Meta Velox \citep{pedreira2022velox} deliver vectorized columnar OLAP performance in-process. \textsc{Kairn} treats these engines as swappable execution plugins behind a uniform Substrait/Arrow C-ABI rather than forcing applications to abandon SQLite's OLTP engine or SQL layer.
 

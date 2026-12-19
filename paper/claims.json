@@ -61,6 +61,12 @@
       "claim": "At TPC-H SF=1 (6,001,215 lineitem rows, 1,500,000 orders rows), both DataFusion Substrait (28.26 ms geomean) and DuckDB Arrow (22.40 ms geomean) pass 22/22 with 22/22 exact row matches; across the 11 queries Stock SQLite WAL completes within 20 s (841.5 ms geomean; 5 more time out >20 s), Kairn achieves 34.3x (DataFusion Substrait, max 511.2x on Q02) and 43.6x (DuckDB Arrow, max 485.4x) paired geometric-mean speedup.",
       "source": "tests/test_tpch_sf1.py + bench/tpch_sf1_results.json",
       "status": "VERIFIED"
+    },
+    {
+      "id": "C11_NSYS_SYNTH_TRACE",
+      "claim": "On a 203.8 MB synthetic exact-schema NVIDIA Nsight Systems (nsys) SQLite trace (5M CUDA kernels, 1M memcpy ops, 500K NVTX ranges), Kairn matches Stock SQLite exactly across 5 official nsys stats queries at 83.1x geometric-mean speedup (DataFusion Substrait) and 108.6x (DuckDB Arrow). On cuda_gpu_kern_sum, even indexed SQLite takes 6,101.3 ms vs. 40.98 ms (148.9x) on Kairn-DataFusion and 20.22 ms (301.7x) on Kairn-DuckDB.",
+      "source": "bench/bench_nsys_trace.py + bench/nsys_trace_results.json",
+      "status": "VERIFIED"
     }
   ]
 }

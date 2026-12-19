@@ -1,0 +1,51 @@
+{
+  "note": "Synthetic NVIDIA Nsight Systems (nsys) SQLite schema trace (5M kernels, 1M memcpy, 500K NVTX)",
+  "sqlite_db_mb": 203.8,
+  "geomean_speedup_datafusion": 83.1,
+  "geomean_speedup_duckdb": 108.6,
+  "cuda_gpu_kern_sum_sqlite_indexed_ms": 6101.3,
+  "cuda_gpu_kern_sum_speedup_vs_indexed_df": 148.9,
+  "cuda_gpu_kern_sum_speedup_vs_indexed_dd": 301.7,
+  "per_query": {
+    "cuda_gpu_kern_sum": {
+      "rows_out": 16,
+      "sqlite_default_ms": 6000.21,
+      "kairn_datafusion_ms": 40.98,
+      "kairn_duckdb_ms": 20.22,
+      "speedup_datafusion": 146.4,
+      "speedup_duckdb": 296.7
+    },
+    "cuda_gpu_kern_by_stream": {
+      "rows_out": 20,
+      "sqlite_default_ms": 7260.82,
+      "kairn_datafusion_ms": 55.62,
+      "kairn_duckdb_ms": 32.66,
+      "speedup_datafusion": 130.5,
+      "speedup_duckdb": 222.3
+    },
+    "cuda_gpu_mem_time_sum": {
+      "rows_out": 4,
+      "sqlite_default_ms": 285.08,
+      "kairn_datafusion_ms": 4.16,
+      "kairn_duckdb_ms": 6.21,
+      "speedup_datafusion": 68.5,
+      "speedup_duckdb": 45.9
+    },
+    "nvtx_sum": {
+      "rows_out": 8,
+      "sqlite_default_ms": 219.13,
+      "kairn_datafusion_ms": 5.78,
+      "kairn_duckdb_ms": 5.7,
+      "speedup_datafusion": 37.9,
+      "speedup_duckdb": 38.4
+    },
+    "gpu_occupancy_heavy_kernels": {
+      "rows_out": 16,
+      "sqlite_default_ms": 1508.74,
+      "kairn_datafusion_ms": 18.87,
+      "kairn_duckdb_ms": 11.59,
+      "speedup_datafusion": 80.0,
+      "speedup_duckdb": 130.2
+    }
+  }
+}

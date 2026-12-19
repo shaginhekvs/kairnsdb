@@ -85,7 +85,10 @@
   <figcaption><strong>Figure 5. Kairn-Micro (87 KB) and Kairn-Hybrid (87 KB base + lazy 13.5 MB DataFusion-Lite) define the embedded Pareto frontier.</strong> Link-time optimization and stripping shrink DataFusion by 81.9% (74.6 MB &rarr; 13.5 MB), while Kairn-Micro delivers 6.10&times; geomean speedup (max 39.44&times;) at 0.44 ms cold-start and 44.2 MB peak RSS with 200/200 differential oracle match (0 divergences).</figcaption>
 </figure>
 
-<h2>6. Formal Correctness, Dual-Plugin ABI &amp; Code Coverage</h2>
+<h2>6. GPU Profiling Case Study (Synthetic <code>nsys</code> SQLite Trace)</h2>
+<p>On a 203.8 MB synthetic exact-schema NVIDIA Nsight Systems (<code>nsys</code>) SQLite trace (5,000,000 <code>CUPTI_ACTIVITY_KIND_KERNEL</code> rows, 1,000,000 <code>CUPTI_ACTIVITY_KIND_MEMCPY</code> rows, 500,000 <code>NVTX_EVENTS</code> rows, plus <code>StringIds</code>), Kairn matched Stock SQLite identically across 5 official <code>nsys stats</code> queries at <strong>83.1&times;</strong> geomean speedup (DataFusion Substrait) and <strong>108.6&times;</strong> (DuckDB Arrow). On <code>cuda_gpu_kern_sum</code>, even indexed SQLite took <strong>6,101.3 ms</strong> vs. <strong>40.98 ms (148.9&times;)</strong> on Kairn-DataFusion and <strong>20.22 ms (301.7&times;)</strong> on Kairn-DuckDB.</p>
+
+<h2>7. Formal Correctness, Dual-Plugin ABI &amp; Code Coverage</h2>
 <ul>
   <li><strong>TLA+ Model Checking (TLC):</strong> 195,874 states generated (31,426 distinct, depth 20) in 2 s with <strong>0 invariant violations</strong> across <code>TypeOK</code>, <code>SnapshotIsolationInv</code>, <code>NoUseAfterFreeInv</code>, <code>NoLostWalFramesInv</code>, and <code>NoSplitBrainDurabilityInv</code>.</li>
   <li><strong>Grammar-Based SQLite Fuzzer &amp; SQLancer Oracles:</strong> 6,000 fuzzed queries across 16 grammar categories (150/150 TLP, 150/150 NoREC, 50/50 <code>SAVEPOINT</code>). Initial sweep caught 200 silent divergences (NULL sort order, ASCII <code>LIKE</code>, div-by-zero); after implementing <code>rewrite_sqlite_semantics</code>, Kairn achieved <strong>5,900/5,900 (100.0%)</strong> analytical SQL coverage, <strong>6,000/6,000 (100.0%)</strong> overall SQLite SQL coverage, and <strong>0 silent divergences</strong>.</li>
