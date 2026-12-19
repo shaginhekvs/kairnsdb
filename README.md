@@ -7,9 +7,9 @@
 <p align="center">
   <strong>Making SQLite Great Again with Decoupled Columnar Analytics and Modular Substrait Execution</strong><br/>
   <a href="https://shaginhekvs.github.io/kairnsdb/">Website &amp; Docs</a> &middot;
-  <a href="docs/getting_started.md">Getting Started</a> &middot;
+  <a href="docs/python_existing_sqlite.md">Python &amp; Existing SQLite</a> &middot;
+  <a href="docs/getting_started.md">C++ Getting Started</a> &middot;
   <a href="docs/guides.md">Guides</a> &middot;
-  <a href="docs/architecture.md">Architecture</a> &middot;
   <a href="paper/kairndb_paper.pdf">Research Paper (PDF)</a>
 </p>
 

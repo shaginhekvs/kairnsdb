@@ -4,7 +4,8 @@ Welcome to the **KairnDB** documentation. KairnDB makes SQLite great again for h
 
 ## Documentation Index
 
-- **[Getting Started (`getting_started.md`)](getting_started.md)** — Clone, build, drop-in C++ quickstart, and choosing an execution tier in under 2 minutes.
+- **[Python Quickstart & Existing SQLite (`python_existing_sqlite.md`)](python_existing_sqlite.md)** — Start here: connect Python directly to any existing `.db` file with zero migration (`python/kairndb.py`).
+- **[C++20 Getting Started (`getting_started.md`)](getting_started.md)** — Build the native C++20 shim, drop-in `LtapConnection`, and choose an execution tier.
 - **[Practical Guides (`guides.md`)](guides.md)** — Step-by-step recipes for swapping backends, accelerating `nsys` GPU traces, Raspberry Pi deployment, CH-benCHmark HTAP, and writing custom CPU/GPU/NPU plugins.
 - **[Architecture (`architecture.md`)](architecture.md)** — Strict Two-Plane Separation, Plane 1 post-WAL CDC & Two-Tier BumpArena/EBR storage, Plane 2 `OlapEngineVTable` C-ABI, and 3-Tier Dynamic Typing soundness.
 - **[GPU, SIMD & Accelerator Execution (`gpu_execution.md`)](gpu_execution.md)** — Portable CPU SIMD (AVX2/AVX-512/NEON), optional Apple Metal UMA persistent `MTLBuffer` pinning (106.6 GB/s), exact `INT64` decimal & radix `GROUP BY` shaders, roofline model, and extensibility to CUDA/Vulkan/NPU.
