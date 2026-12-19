@@ -286,7 +286,7 @@ On the 10-query analytical suite, both \textsc{KairnDB} plugins matched indexed 
 \section*{Impact Statement}
 \paragraph{Practical Impact.} Enabling fast, isolated HTAP directly inside embedded SQLite lowers the architectural barrier for edge analytics, local-first software, and privacy-preserving on-device telemetry without requiring separate OLAP daemons or fragile ETL pipelines.
 
-\paragraph{Experimental Boundaries.} All measurements reflect single-node Apple M1 Pro (16\,GB UMA) behavior on TPC-H SF=0.25 and synthetic HTAP microbenchmarks. Results should not be extrapolated unverified to multi-terabyte distributed clusters or multi-process concurrent SQLite writer topologies without additional benchmarking.
+\paragraph{Experimental Boundaries.} All measurements reflect single-node Apple M1 Pro (16\,GB UMA) behavior across TPC-H SF=0.25 and SF=1 (6.0M \texttt{lineitem} rows), CH-benCHmark ($W=20$, 600K \texttt{order\_line} rows), 5M-kernel synthetic \texttt{nsys} GPU traces, 32M-row hardware microbenchmarks, and 6,000-query differential fuzzing. Results should not be extrapolated unverified to multi-terabyte distributed clusters, non-macOS server platforms, or multi-process concurrent SQLite writer topologies without additional benchmarking.
 
 \bibliographystyle{plainnat}
 \bibliography{references}
