@@ -1,0 +1,10 @@
+{
+  "rows": 500000,
+  "queries": [
+    {"query": "count_star", "appender_ms": 65.3027, "zerocopy_ms": 0.261917, "speedup": 249.326, "rows": 1, "exact_match": true},
+    {"query": "filtered_sum", "appender_ms": 62.1065, "zerocopy_ms": 1.78433, "speedup": 34.8066, "rows": 1, "exact_match": true},
+    {"query": "groupby_64", "appender_ms": 62.5158, "zerocopy_ms": 4.83379, "speedup": 12.9331, "rows": 64, "exact_match": true},
+    {"query": "text_groupby", "appender_ms": 64.2066, "zerocopy_ms": 15.577, "speedup": 4.1219, "rows": 32, "exact_match": true}
+  ],
+  "geomean_speedup": 26.08
+}

@@ -81,3 +81,9 @@ add_executable(bench_native_hardware
   bench/bench_native_hardware.cpp
 )
 target_link_libraries(bench_native_hardware PRIVATE sqlite_ltap ltap_metal_simd)
+
+# DuckDB Appender vs Zero-Copy Arrow Replacement Scan A/B Benchmark
+add_executable(bench_duckdb_zerocopy
+  bench/bench_duckdb_zerocopy.cpp
+)
+target_link_libraries(bench_duckdb_zerocopy PRIVATE sqlite_ltap)

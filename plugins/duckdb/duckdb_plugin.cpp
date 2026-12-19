@@ -1,5 +1,6 @@
 #include <duckdb.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
@@ -20,6 +21,8 @@ struct DuckDbEngine {
   duckdb_database db = nullptr;
   duckdb_connection con = nullptr;
   std::mutex mu;
+  const SnapshotToken* active_snap = nullptr;
+  bool use_appender_legacy = false;
 
   ~DuckDbEngine() {
     if (con) duckdb_disconnect(&con);
@@ -65,9 +68,290 @@ std::vector<std::string> find_tables(const std::string& sql) {
   return out;
 }
 
-// Materializes a SnapshotToken's ArrowArrayStream into a DuckDB in-memory table via Appender.
-bool load_table_from_arrow(duckdb_connection con, const std::string& table_name,
-                           const SnapshotToken* snap, std::string& err) {
+// ---------------------------------------------------------------------------
+// Zero-Copy Replacement Scan + Streaming Arrow Table Function (kairn_arrow_scan)
+// Eliminates CREATE TEMP TABLE + row-by-row duckdb_appender materialization and
+// honors DuckDB projection pushdown directly over Plane 1 ArrowArrayStreams.
+// ---------------------------------------------------------------------------
+struct KairnArrowBindData {
+  std::string table_name;
+  std::vector<char> col_formats;  // 'l', 'g', 'u', 'z'
+  DuckDbEngine* engine = nullptr;
+};
+
+struct KairnArrowInitData {
+  ArrowArrayStream stream{};
+  bool stream_open = false;
+  ArrowSchema schema{};
+  bool schema_open = false;
+  duckdb_arrow_converted_schema converted_schema = nullptr;
+  ArrowArray cur_batch{};
+  bool has_batch = false;
+  int64_t batch_row_offset = 0;
+  std::vector<idx_t> proj_cols;
+
+  ~KairnArrowInitData() {
+    if (has_batch && cur_batch.release) {
+      cur_batch.release(&cur_batch);
+    }
+    if (converted_schema) {
+      duckdb_destroy_arrow_converted_schema(&converted_schema);
+    }
+    if (schema_open && schema.release) {
+      schema.release(&schema);
+    }
+    if (stream_open && stream.release) {
+      stream.release(&stream);
+    }
+  }
+};
+
+static void destroy_bind_data(void* p) { delete static_cast<KairnArrowBindData*>(p); }
+static void destroy_init_data(void* p) { delete static_cast<KairnArrowInitData*>(p); }
+
+static duckdb_type arrow_fmt_to_duckdb_type(char fmt) {
+  if (fmt == 'l' || fmt == 'i') return DUCKDB_TYPE_BIGINT;
+  if (fmt == 'g' || fmt == 'f') return DUCKDB_TYPE_DOUBLE;
+  if (fmt == 'u' || fmt == 'U') return DUCKDB_TYPE_VARCHAR;
+  if (fmt == 'z' || fmt == 'Z') return DUCKDB_TYPE_BLOB;
+  return DUCKDB_TYPE_BIGINT;
+}
+
+static void kairn_arrow_bind(duckdb_bind_info info) {
+  auto* eng = static_cast<DuckDbEngine*>(duckdb_bind_get_extra_info(info));
+  if (!eng || !eng->active_snap) {
+    duckdb_bind_set_error(info, "kairn_arrow_scan: no active snapshot");
+    return;
+  }
+
+  duckdb_value param = duckdb_bind_get_parameter(info, 0);
+  char* tname_c = duckdb_get_varchar(param);
+  std::string table_name = tname_c ? to_lower_str(tname_c) : "";
+  if (tname_c) duckdb_free(tname_c);
+  duckdb_destroy_value(&param);
+
+  ArrowArrayStream stream{};
+  if (eng->active_snap->open_table_stream(eng->active_snap->table_provider_ctx,
+                                          table_name.c_str(),
+                                          eng->active_snap->snapshot_lsn, &stream) != 0) {
+    std::string msg = "kairn_arrow_scan: open_table_stream failed for " + table_name;
+    duckdb_bind_set_error(info, msg.c_str());
+    return;
+  }
+
+  ArrowSchema schema{};
+  if (stream.get_schema(&stream, &schema) != 0) {
+    if (stream.release) stream.release(&stream);
+    duckdb_bind_set_error(info, "kairn_arrow_scan: get_schema failed");
+    return;
+  }
+
+  auto* bdata = new KairnArrowBindData();
+  bdata->table_name = table_name;
+  bdata->engine = eng;
+  bdata->col_formats.reserve(static_cast<size_t>(schema.n_children));
+
+  for (int64_t i = 0; i < schema.n_children; ++i) {
+    const char* cname = schema.children[i]->name ? schema.children[i]->name : "c";
+    char fmt = (schema.children[i]->format && schema.children[i]->format[0])
+                   ? schema.children[i]->format[0]
+                   : 'l';
+    bdata->col_formats.push_back(fmt);
+    duckdb_logical_type lt = duckdb_create_logical_type(arrow_fmt_to_duckdb_type(fmt));
+    duckdb_bind_add_result_column(info, cname, lt);
+    duckdb_destroy_logical_type(&lt);
+  }
+
+  if (schema.release) schema.release(&schema);
+  if (stream.release) stream.release(&stream);
+
+  duckdb_bind_set_bind_data(info, bdata, destroy_bind_data);
+}
+
+static void kairn_arrow_init(duckdb_init_info info) {
+  auto* bdata = static_cast<KairnArrowBindData*>(duckdb_init_get_bind_data(info));
+  auto* eng = bdata ? bdata->engine : nullptr;
+  if (!bdata || !eng || !eng->active_snap) {
+    duckdb_init_set_error(info, "kairn_arrow_scan: missing bind data or snapshot");
+    return;
+  }
+
+  auto* idata = new KairnArrowInitData();
+  if (eng->active_snap->open_table_stream(eng->active_snap->table_provider_ctx,
+                                          bdata->table_name.c_str(),
+                                          eng->active_snap->snapshot_lsn, &idata->stream) != 0) {
+    delete idata;
+    duckdb_init_set_error(info, "kairn_arrow_scan: open_table_stream failed in init");
+    return;
+  }
+  idata->stream_open = true;
+
+  if (idata->stream.get_schema(&idata->stream, &idata->schema) == 0) {
+    idata->schema_open = true;
+    duckdb_error_data err = duckdb_schema_from_arrow(eng->con, &idata->schema, &idata->converted_schema);
+    if (err) {
+      duckdb_destroy_error_data(&err);
+      idata->converted_schema = nullptr;
+    }
+  }
+
+  idx_t proj_cnt = duckdb_init_get_column_count(info);
+  idata->proj_cols.resize(proj_cnt);
+  for (idx_t i = 0; i < proj_cnt; ++i) {
+    idata->proj_cols[i] = duckdb_init_get_column_index(info, i);
+  }
+
+  duckdb_init_set_init_data(info, idata, destroy_init_data);
+}
+
+static void kairn_arrow_func(duckdb_function_info info, duckdb_data_chunk output) {
+  auto* bdata = static_cast<KairnArrowBindData*>(duckdb_function_get_bind_data(info));
+  auto* idata = static_cast<KairnArrowInitData*>(duckdb_function_get_init_data(info));
+  auto* eng = bdata ? bdata->engine : nullptr;
+  if (!bdata || !idata || !eng) {
+    duckdb_data_chunk_set_size(output, 0);
+    return;
+  }
+
+  const idx_t vec_size = duckdb_vector_size();
+  const idx_t ncols = static_cast<idx_t>(bdata->col_formats.size());
+
+  while (true) {
+    if (!idata->has_batch) {
+      std::memset(&idata->cur_batch, 0, sizeof(idata->cur_batch));
+      if (idata->stream.get_next(&idata->stream, &idata->cur_batch) != 0 ||
+          !idata->cur_batch.release) {
+        duckdb_data_chunk_set_size(output, 0);
+        return;
+      }
+      if (idata->cur_batch.length == 0) {
+        idata->cur_batch.release(&idata->cur_batch);
+        continue;
+      }
+      idata->has_batch = true;
+      idata->batch_row_offset = 0;
+    }
+
+    // Fast path: full zero-copy ownership transfer via duckdb_data_chunk_from_arrow
+    // when the Arrow batch fits inside a single DuckDB DataChunk (<= vec_size).
+    if (idata->batch_row_offset == 0 &&
+        static_cast<idx_t>(idata->cur_batch.length) <= vec_size &&
+        idata->converted_schema != nullptr) {
+      duckdb_data_chunk arrow_chunk = nullptr;
+      ArrowArray moved_batch = idata->cur_batch;
+      std::memset(&idata->cur_batch, 0, sizeof(idata->cur_batch));
+      idata->has_batch = false;
+
+      duckdb_error_data err = duckdb_data_chunk_from_arrow(
+          eng->con, &moved_batch, idata->converted_schema, &arrow_chunk);
+      if (!err && arrow_chunk) {
+        idx_t nrows = duckdb_data_chunk_get_size(arrow_chunk);
+        for (idx_t out_c = 0; out_c < idata->proj_cols.size(); ++out_c) {
+          idx_t col_idx = idata->proj_cols[out_c];
+          if (col_idx >= ncols) continue;  // e.g. COUNT(*) virtual column
+          duckdb_vector_reference_vector(
+              duckdb_data_chunk_get_vector(output, out_c),
+              duckdb_data_chunk_get_vector(arrow_chunk, col_idx));
+        }
+        duckdb_data_chunk_set_size(output, nrows);
+        duckdb_destroy_data_chunk(&arrow_chunk);
+        return;
+      }
+      if (err) duckdb_destroy_error_data(&err);
+      if (moved_batch.release) moved_batch.release(&moved_batch);
+      continue;
+    }
+
+    // Streaming vectorized slice path for large L1 Arrow batches (> vec_size):
+    // copies only projected columns in contiguous vector slices, zero temp table / DDL / appender.
+    int64_t remaining = idata->cur_batch.length - idata->batch_row_offset;
+    idx_t take = static_cast<idx_t>(std::min<int64_t>(remaining, static_cast<int64_t>(vec_size)));
+    int64_t row_base = idata->batch_row_offset;
+
+    for (idx_t out_c = 0; out_c < idata->proj_cols.size(); ++out_c) {
+      idx_t col_idx = idata->proj_cols[out_c];
+      if (col_idx >= ncols) continue;  // COUNT(*) virtual row-id projection
+
+      const ArrowArray* child = idata->cur_batch.children[col_idx];
+      int64_t src_base = row_base + child->offset;
+      duckdb_vector dst_vec = duckdb_data_chunk_get_vector(output, out_c);
+      char fmt = bdata->col_formats[col_idx];
+
+      // Handle nulls if validity bitmap is present and batch has nulls
+      const auto* bm = static_cast<const uint8_t*>(child->buffers[0]);
+      uint64_t* dst_val = nullptr;
+      if (bm && child->null_count != 0) {
+        duckdb_vector_ensure_validity_writable(dst_vec);
+        dst_val = duckdb_vector_get_validity(dst_vec);
+      }
+
+      if (fmt == 'l' || fmt == 'i') {
+        auto* dst = static_cast<int64_t*>(duckdb_vector_get_data(dst_vec));
+        const auto* src = static_cast<const int64_t*>(child->buffers[1]);
+        std::memcpy(dst, src + src_base, take * sizeof(int64_t));
+        if (dst_val) {
+          for (idx_t r = 0; r < take; ++r) {
+            int64_t idx = src_base + static_cast<int64_t>(r);
+            if (((bm[idx >> 3] >> (idx & 7)) & 1u) == 0) {
+              duckdb_validity_set_row_invalid(dst_val, r);
+            }
+          }
+        }
+      } else if (fmt == 'g' || fmt == 'f') {
+        auto* dst = static_cast<double*>(duckdb_vector_get_data(dst_vec));
+        const auto* src = static_cast<const double*>(child->buffers[1]);
+        std::memcpy(dst, src + src_base, take * sizeof(double));
+        if (dst_val) {
+          for (idx_t r = 0; r < take; ++r) {
+            int64_t idx = src_base + static_cast<int64_t>(r);
+            if (((bm[idx >> 3] >> (idx & 7)) & 1u) == 0) {
+              duckdb_validity_set_row_invalid(dst_val, r);
+            }
+          }
+        }
+      } else if (fmt == 'u' || fmt == 'U' || fmt == 'z' || fmt == 'Z') {
+        const auto* offs = static_cast<const int32_t*>(child->buffers[1]);
+        const auto* data = static_cast<const char*>(child->buffers[2]);
+        for (idx_t r = 0; r < take; ++r) {
+          int64_t idx = src_base + static_cast<int64_t>(r);
+          if (bm && ((bm[idx >> 3] >> (idx & 7)) & 1u) == 0) {
+            if (!dst_val) {
+              duckdb_vector_ensure_validity_writable(dst_vec);
+              dst_val = duckdb_vector_get_validity(dst_vec);
+            }
+            duckdb_validity_set_row_invalid(dst_val, r);
+          } else {
+            duckdb_vector_assign_string_element_len(
+                dst_vec, r, data + offs[idx], static_cast<idx_t>(offs[idx + 1] - offs[idx]));
+          }
+        }
+      }
+    }
+
+    idata->batch_row_offset += static_cast<int64_t>(take);
+    if (idata->batch_row_offset >= idata->cur_batch.length) {
+      idata->cur_batch.release(&idata->cur_batch);
+      idata->has_batch = false;
+      idata->batch_row_offset = 0;
+    }
+    duckdb_data_chunk_set_size(output, take);
+    return;
+  }
+}
+
+static void kairn_replacement_scan(duckdb_replacement_scan_info info,
+                                   const char* table_name, void* data) {
+  auto* eng = static_cast<DuckDbEngine*>(data);
+  if (!eng || !eng->active_snap || !table_name) return;
+  duckdb_replacement_scan_set_function_name(info, "kairn_arrow_scan");
+  duckdb_value val = duckdb_create_varchar(table_name);
+  duckdb_replacement_scan_add_parameter(info, val);
+  duckdb_destroy_value(&val);
+}
+
+// Legacy Appender materializer (retained only for A/B benchmarking via KAIRN_DUCKDB_USE_APPENDER=1)
+bool load_table_from_arrow_appender(duckdb_connection con, const std::string& table_name,
+                                    const SnapshotToken* snap, std::string& err) {
   ArrowArrayStream stream{};
   if (snap->open_table_stream(snap->table_provider_ctx, table_name.c_str(),
                               snap->snapshot_lsn, &stream) != 0) {
@@ -311,7 +595,7 @@ static const char* const kDuckUris[] = {"urn:sqlite:semantics:v1"};
 OlapCapabilities duck_get_capabilities(void*) {
   OlapCapabilities caps{};
   caps.abi_version = SQLITE_LTAP_PLUGIN_ABI_VERSION;
-  caps.engine_name = "duckdb-2.0-cpp";
+  caps.engine_name = "duckdb-2.0-zero-copy-arrow";
   caps.capability_flags = LTAP_CAP_SQL_FALLBACK | LTAP_CAP_SQLITE_SEM_V1 | LTAP_CAP_SPILL_TO_DISK;
   caps.supported_extension_uris = kDuckUris;
   caps.num_extension_uris = 1;
@@ -336,12 +620,21 @@ int duck_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
   auto* plan = static_cast<DuckDbPlan*>(plan_ptr);
   std::lock_guard<std::mutex> lk(eng->mu);
 
-  for (const auto& t : plan->tables) {
-    std::string lerr;
-    if (!load_table_from_arrow(eng->con, t, snap, lerr)) {
-      if (err_msg) *err_msg = dup_str(lerr);
-      return -1;
+  struct SnapGuard {
+    DuckDbEngine* e;
+    ~SnapGuard() { e->active_snap = nullptr; }
+  } guard{eng};
+
+  if (eng->use_appender_legacy) {
+    for (const auto& t : plan->tables) {
+      std::string lerr;
+      if (!load_table_from_arrow_appender(eng->con, t, snap, lerr)) {
+        if (err_msg) *err_msg = dup_str(lerr);
+        return -1;
+      }
     }
+  } else {
+    eng->active_snap = snap;
   }
 
   duckdb_result res;
@@ -429,6 +722,9 @@ extern "C" int sqlite_ltap_plugin_init(const char* /*config_json*/,
                                        void** out_engine,
                                        OlapEngineVTable* out_vtable) {
   auto* eng = new DuckDbEngine();
+  const char* legacy_env = std::getenv("KAIRN_DUCKDB_USE_APPENDER");
+  eng->use_appender_legacy = (legacy_env && std::strcmp(legacy_env, "1") == 0);
+
   if (duckdb_open(nullptr, &eng->db) == DuckDBError) {
     delete eng;
     return -1;
@@ -437,6 +733,23 @@ extern "C" int sqlite_ltap_plugin_init(const char* /*config_json*/,
     delete eng;
     return -1;
   }
+
+  // Register kairn_arrow_scan table function + replacement scan for zero-copy Arrow streaming
+  duckdb_table_function tf = duckdb_create_table_function();
+  duckdb_table_function_set_name(tf, "kairn_arrow_scan");
+  duckdb_logical_type vt = duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
+  duckdb_table_function_add_parameter(tf, vt);
+  duckdb_destroy_logical_type(&vt);
+  duckdb_table_function_set_extra_info(tf, eng, nullptr);
+  duckdb_table_function_set_bind(tf, kairn_arrow_bind);
+  duckdb_table_function_set_init(tf, kairn_arrow_init);
+  duckdb_table_function_set_function(tf, kairn_arrow_func);
+  duckdb_table_function_supports_projection_pushdown(tf, true);
+  duckdb_register_table_function(eng->con, tf);
+  duckdb_destroy_table_function(&tf);
+
+  duckdb_add_replacement_scan(eng->db, kairn_replacement_scan, eng, nullptr);
+
   *out_engine = eng;
   std::memset(out_vtable, 0, sizeof(*out_vtable));
   out_vtable->get_capabilities = duck_get_capabilities;

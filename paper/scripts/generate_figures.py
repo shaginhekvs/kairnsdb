@@ -176,40 +176,65 @@ def make_fig_htap(full_bench):
 def make_fig_hardware(hw):
     sweep = hw["metal_vs_simd_sweep"]
     alloc = hw["allocator_bench"]
+    i64 = hw["metal_int64_decimal"][-1]   # 32M rows
+    rad = hw["metal_radix_groupby"][-1]   # 32M rows
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.4, 3.5))
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(12.2, 3.5), gridspec_kw={"width_ratios": [1.35, 1.0, 1.0]})
 
-    # Panel A: Metal UMA Zero-Copy vs ARM NEON SIMD Bandwidth
+    # Panel A: ARM NEON vs Per-Call Metal UMA vs Persistent L1 Metal UMA
     ns = [r["n"] / 1e6 for r in sweep]
     neon_bw = [r["neon_gbps"] for r in sweep]
-    metal_bw = [r["metal_gbps"] for r in sweep]
-    ax1.plot(ns, neon_bw, "o-", color=C_DUCK, lw=2.0, label="ARM NEON FP32 SIMD")
-    ax1.plot(ns, metal_bw, "s-", color=C_METAL, lw=2.0, label="Apple Metal UMA (16KB Zero-Copy, Per-Call Pin)")
+    metal_pc = [r["metal_gbps"] for r in sweep]
+    metal_pers = [r["metal_persistent_gbps"] for r in sweep]
+    ax1.plot(ns, metal_pers, "^-", color=C_LTAP, lw=2.2, label="Metal UMA (Persistent L1 Pin, 106.6 GB/s)")
+    ax1.plot(ns, neon_bw, "o-", color=C_DUCK, lw=1.9, label="ARM NEON FP32 SIMD (48.3 GB/s)")
+    ax1.plot(ns, metal_pc, "s--", color=C_METAL, lw=1.7, label="Metal UMA (Per-Call Pin, 37.5 GB/s)")
+    ax1.axvline(2.0, color="#64748B", ls=":", lw=1.1)
+    ax1.text(2.15, 14, "Crossover\n(2M rows)", fontsize=7.5, color="#475569")
     ax1.set_xscale("log")
     ax1.set_xlabel("Input Rows (Millions, log scale)")
-    ax1.set_ylabel("Effective Scan Bandwidth (GB/s)")
-    ax1.set_title("(a) Apple M1 Pro UMA: NEON vs. Metal Zero-Copy")
-    ax1.set_ylim(0, 58)
+    ax1.set_ylabel("Effective Bandwidth (GB/s)")
+    ax1.set_title("(a) Persistent L1 Metal Pinning vs. NEON")
+    ax1.set_ylim(0, 122)
     ax1.grid(True, ls=":", alpha=0.5)
-    ax1.legend(frameon=False, loc="lower right")
+    ax1.legend(frameon=True, facecolor="white", framealpha=0.9, edgecolor="none", loc="upper left", fontsize=7.2)
 
-    # Panel B: Two-Tier BumpArena vs macOS System malloc
+    # Panel B: Exact INT64 Decimal & 64-Bucket Radix GROUP BY at 32M Rows
+    k_labels = ["INT64 Decimal\nFilter-Agg\n(32M rows)", "Radix Hash\nGROUP BY (64b)\n(32M rows)"]
+    cpu_bw = [i64["cpu_gbps"], rad["cpu_gbps"]]
+    gpu_bw = [i64["metal_gbps"], rad["metal_gbps"]]
+    sps = [i64["speedup"], rad["speedup"]]
+    xk = np.arange(len(k_labels))
+    wk = 0.34
+    ax2.bar(xk - wk / 2, cpu_bw, wk, color=C_DUCK, label="CPU Baseline")
+    ax2.bar(xk + wk / 2, gpu_bw, wk, color=C_LTAP, label="Persistent Metal UMA")
+    ax2.set_xticks(xk)
+    ax2.set_xticklabels(k_labels, fontsize=7.8)
+    ax2.set_ylabel("Effective Bandwidth (GB/s)")
+    ax2.set_title("(b) Exact INT64 & Radix Metal Kernels")
+    ax2.set_ylim(0, 118)
+    ax2.grid(axis="y", ls=":", alpha=0.5)
+    ax2.legend(frameon=False, loc="upper right", fontsize=7.5)
+    for i, sp in enumerate(sps):
+        ax2.text(xk[i] + wk / 2, gpu_bw[i] + 2.5, f"{sp:.2f}×", ha="center", fontweight="bold", color=C_LTAP, fontsize=8.5)
+
+    # Panel C: Two-Tier BumpArena vs macOS System malloc
     threads = [r["threads"] for r in alloc]
     x = np.arange(len(threads))
     w = 0.34
     m_ms = [r["malloc_ms"] for r in alloc]
     a_ms = [r["bump_arena_ms"] for r in alloc]
-    b1 = ax2.bar(x - w / 2, m_ms, w, color=C_SQLITE, label="System malloc/free")
-    b2 = ax2.bar(x + w / 2, a_ms, w, color=C_LTAP, label="Two-Tier BumpArena (O(1) Reset)")
-    ax2.set_xticks(x)
-    ax2.set_xticklabels([f"{t}T" for t in threads])
-    ax2.set_xlabel("Concurrent Worker Threads (200K allocs/thread)")
-    ax2.set_ylabel("Wall-Clock Time (ms)")
-    ax2.set_title("(b) Multi-Threaded Allocator Scaling (Up to 8.9× Faster)")
-    ax2.grid(axis="y", ls=":", alpha=0.5)
-    ax2.legend(frameon=False, loc="upper left")
+    ax3.bar(x - w / 2, m_ms, w, color=C_SQLITE, label="System malloc/free")
+    ax3.bar(x + w / 2, a_ms, w, color=C_LTAP, label="Two-Tier BumpArena")
+    ax3.set_xticks(x)
+    ax3.set_xticklabels([f"{t}T" for t in threads])
+    ax3.set_xlabel("Worker Threads (200K allocs/thread)")
+    ax3.set_ylabel("Wall-Clock Time (ms)")
+    ax3.set_title("(c) Allocator Scaling (Up to 7.9× Faster)")
+    ax3.grid(axis="y", ls=":", alpha=0.5)
+    ax3.legend(frameon=False, loc="upper left", fontsize=7.5)
     for i, r in enumerate(alloc):
-        ax2.text(x[i] + w / 2, a_ms[i] + 0.45, f"{r['speedup']:.1f}×", ha="center", fontweight="bold", color=C_LTAP, fontsize=8.5)
+        ax3.text(x[i] + w / 2, a_ms[i] + 0.45, f"{r['speedup']:.1f}×", ha="center", fontweight="bold", color=C_LTAP, fontsize=8.2)
 
     fig.tight_layout()
     fig.savefig(FIG_DIR / "fig_hardware_roofline.pdf")

@@ -1,0 +1,210 @@
+{
+  "hardware": "Apple M1 Pro (16GB UMA, macOS arm64)",
+  "warehouses": 20,
+  "order_line_rows": 600000,
+  "sqlite_db_mb": 58.44,
+  "olap_queries": {
+    "CH-Q01": {
+      "sqlite_ms": 348.38,
+      "kairn_datafusion_ms": 6.25,
+      "kairn_duckdb_ms": 5.76,
+      "speedup_datafusion": 55.77,
+      "speedup_duckdb": 60.43,
+      "rows": 10,
+      "exact_match": true
+    },
+    "CH-Q03": {
+      "sqlite_ms": 347.87,
+      "kairn_datafusion_ms": 5.52,
+      "kairn_duckdb_ms": 8.26,
+      "speedup_datafusion": 63.04,
+      "speedup_duckdb": 42.11,
+      "rows": 20,
+      "exact_match": true
+    },
+    "CH-Q05": {
+      "sqlite_ms": 325.88,
+      "kairn_datafusion_ms": 21.37,
+      "kairn_duckdb_ms": 20.56,
+      "speedup_datafusion": 15.25,
+      "speedup_duckdb": 15.85,
+      "rows": 4,
+      "exact_match": true
+    },
+    "CH-Q06": {
+      "sqlite_ms": 115.53,
+      "kairn_datafusion_ms": 1.21,
+      "kairn_duckdb_ms": 1.72,
+      "speedup_datafusion": 95.16,
+      "speedup_duckdb": 67.16,
+      "rows": 1,
+      "exact_match": true
+    },
+    "CH-Q07": {
+      "sqlite_ms": 1127.14,
+      "kairn_datafusion_ms": 8.98,
+      "kairn_duckdb_ms": 846.65,
+      "speedup_datafusion": 125.48,
+      "speedup_duckdb": 1.33,
+      "rows": 2,
+      "exact_match": true
+    },
+    "CH-Q08": {
+      "sqlite_ms": 282.62,
+      "kairn_datafusion_ms": 10.54,
+      "kairn_duckdb_ms": 16.32,
+      "speedup_datafusion": 26.8,
+      "speedup_duckdb": 17.32,
+      "rows": 4,
+      "exact_match": true
+    },
+    "CH-Q10": {
+      "sqlite_ms": 312.79,
+      "kairn_datafusion_ms": 13.25,
+      "kairn_duckdb_ms": 11.81,
+      "speedup_datafusion": 23.61,
+      "speedup_duckdb": 26.49,
+      "rows": 20,
+      "exact_match": true
+    },
+    "CH-Q12": {
+      "sqlite_ms": 614.75,
+      "kairn_datafusion_ms": 7.34,
+      "kairn_duckdb_ms": 9.53,
+      "speedup_datafusion": 83.7,
+      "speedup_duckdb": 64.52,
+      "rows": 1,
+      "exact_match": true
+    },
+    "CH-Q14": {
+      "sqlite_ms": 127.24,
+      "kairn_datafusion_ms": 3.86,
+      "kairn_duckdb_ms": 3.74,
+      "speedup_datafusion": 32.98,
+      "speedup_duckdb": 34.01,
+      "rows": 1,
+      "exact_match": true
+    },
+    "CH-Q18": {
+      "sqlite_ms": 718.08,
+      "kairn_datafusion_ms": 15.18,
+      "kairn_duckdb_ms": 11.91,
+      "speedup_datafusion": 47.3,
+      "speedup_duckdb": 60.3,
+      "rows": 20,
+      "exact_match": true
+    }
+  },
+  "olap_geomean_speedup_datafusion": 47.03,
+  "olap_geomean_speedup_duckdb": 27.17,
+  "htap_sweep": [
+    {
+      "mode": "sqlite_wal",
+      "olap_streams": 0,
+      "oltp_tps": 5148.1,
+      "oltp_p50_us": 55.1,
+      "oltp_p99_us": 2455.2,
+      "olap_qps": 0.0,
+      "peak_wal_kb": 490.9
+    },
+    {
+      "mode": "kairn_datafusion",
+      "olap_streams": 0,
+      "oltp_tps": 4654.5,
+      "oltp_p50_us": 59.6,
+      "oltp_p99_us": 2313.1,
+      "olap_qps": 0.0,
+      "peak_wal_kb": 494.9
+    },
+    {
+      "mode": "kairn_duckdb",
+      "olap_streams": 0,
+      "oltp_tps": 4839.7,
+      "oltp_p50_us": 58.3,
+      "oltp_p99_us": 2230.0,
+      "olap_qps": 0.0,
+      "peak_wal_kb": 486.9
+    },
+    {
+      "mode": "sqlite_wal",
+      "olap_streams": 2,
+      "oltp_tps": 3542.6,
+      "oltp_p50_us": 84.3,
+      "oltp_p99_us": 3778.9,
+      "olap_qps": 0.77,
+      "peak_wal_kb": 1008273.5
+    },
+    {
+      "mode": "kairn_datafusion",
+      "olap_streams": 2,
+      "oltp_tps": 4196.4,
+      "oltp_p50_us": 86.3,
+      "oltp_p99_us": 2372.8,
+      "olap_qps": 302.89,
+      "peak_wal_kb": 490.9
+    },
+    {
+      "mode": "kairn_duckdb",
+      "olap_streams": 2,
+      "oltp_tps": 4307.8,
+      "oltp_p50_us": 83.2,
+      "oltp_p99_us": 2252.3,
+      "olap_qps": 327.56,
+      "peak_wal_kb": 486.9
+    },
+    {
+      "mode": "sqlite_wal",
+      "olap_streams": 4,
+      "oltp_tps": 1333.8,
+      "oltp_p50_us": 422.1,
+      "oltp_p99_us": 2105.9,
+      "olap_qps": 0.78,
+      "peak_wal_kb": 477336.6
+    },
+    {
+      "mode": "kairn_datafusion",
+      "olap_streams": 4,
+      "oltp_tps": 3458.8,
+      "oltp_p50_us": 87.8,
+      "oltp_p99_us": 2820.9,
+      "olap_qps": 321.26,
+      "peak_wal_kb": 486.9
+    },
+    {
+      "mode": "kairn_duckdb",
+      "olap_streams": 4,
+      "oltp_tps": 2799.7,
+      "oltp_p50_us": 86.4,
+      "oltp_p99_us": 4772.4,
+      "olap_qps": 425.71,
+      "peak_wal_kb": 490.9
+    },
+    {
+      "mode": "sqlite_wal",
+      "olap_streams": 8,
+      "oltp_tps": 219.2,
+      "oltp_p50_us": 1432.4,
+      "oltp_p99_us": 8634.8,
+      "olap_qps": 0.6,
+      "peak_wal_kb": 135392.7
+    },
+    {
+      "mode": "kairn_datafusion",
+      "olap_streams": 8,
+      "oltp_tps": 3298.3,
+      "oltp_p50_us": 88.3,
+      "oltp_p99_us": 3283.4,
+      "olap_qps": 365.91,
+      "peak_wal_kb": 482.8
+    },
+    {
+      "mode": "kairn_duckdb",
+      "olap_streams": 8,
+      "oltp_tps": 1455.9,
+      "oltp_p50_us": 85.4,
+      "oltp_p99_us": 13252.3,
+      "olap_qps": 515.97,
+      "peak_wal_kb": 478.8
+    }
+  ]
+}

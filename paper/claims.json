@@ -67,6 +67,24 @@
       "claim": "On a 203.8 MB synthetic exact-schema NVIDIA Nsight Systems (nsys) SQLite trace (5M CUDA kernels, 1M memcpy ops, 500K NVTX ranges), Kairn matches Stock SQLite exactly across 5 official nsys stats queries at 83.1x geometric-mean speedup (DataFusion Substrait) and 108.6x (DuckDB Arrow). On cuda_gpu_kern_sum, even indexed SQLite takes 6,101.3 ms vs. 40.98 ms (148.9x) on Kairn-DataFusion and 20.22 ms (301.7x) on Kairn-DuckDB.",
       "source": "bench/bench_nsys_trace.py + bench/nsys_trace_results.json",
       "status": "VERIFIED"
+    },
+    {
+      "id": "C12_PERSISTENT_METAL_UMA",
+      "claim": "Caching persistent MTLBuffer handles on 16 KB page-aligned L1 segments eliminates per-call IOKit GPU page-table pinning on Apple M1 Pro UMA, raising FP32 filter-agg throughput from 37.5-38.6 GB/s (per-call) to 106.2-106.6 GB/s (2.20x-2.30x faster than ARM NEON, crossover at 2M rows). Exact fixed-point INT64 decimal filter-agg reaches 99.2 GB/s (4.63x over CPU at 32M rows, bit-for-bit exact) and 64-bucket radix hash GROUP BY reaches 30.9 GB/s (1.63x over CPU at 32M rows, exact across all 64 buckets).",
+      "source": "plugins/metal_simd/metal_simd_plugin.mm + bench/bench_native_hardware.cpp + bench/hardware_results.json",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C13_DUCKDB_ZEROCOPY_SCAN",
+      "claim": "Replacing the row-by-row DuckDB C Appender in plugins/duckdb/duckdb_plugin.cpp with a DuckDB replacement scan table function (kairn_arrow_scan with projection_pushdown and duckdb_data_chunk_from_arrow) delivers 26.08x geometric-mean speedup on 500K rows (249.33x on COUNT(*): 0.26 ms vs. 65.30 ms; 34.81x on filtered SUM; 12.93x on 64-group GROUP BY; 4.12x on text GROUP BY) with exact output parity.",
+      "source": "plugins/duckdb/duckdb_plugin.cpp + bench/bench_duckdb_zerocopy.cpp + bench/duckdb_zerocopy_results.json",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C14_CH_BENCHMARK_APPLE",
+      "claim": "On the CH-benCHmark (W=20, 600K order_line rows, 58.4 MB indexed SQLite WAL DB on Apple M1 Pro), Kairn matches Stock SQLite identically across 10 analytical queries (47.03x geomean on DataFusion Substrait, max 125.5x on CH-Q07; 27.17x on DuckDB Arrow). Under mixed TPC-C OLTP + 8 concurrent OLAP streams, Stock SQLite WAL collapses to 219.2 TPS (p99 8,634.8 us, 135.4 MB WAL, 0.60 OLAP q/s; peaking at 1,008.3 MB WAL at 2 streams), while Kairn-DataFusion sustains 3,298.3 TPS (15.0x), 3,283.4 us p99 (2.63x lower), flat 482.8 KB WAL (280x-2,054x smaller), and 365.9 OLAP q/s (610x), and Kairn-DuckDB reaches 516.0 OLAP q/s (860x) at 478.8 KB WAL.",
+      "source": "bench/bench_ch_benchmark.py + bench/ch_benchmark_results.json",
+      "status": "VERIFIED"
     }
   ]
 }

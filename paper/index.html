@@ -73,10 +73,10 @@
   <figcaption><strong>Figure 3. Decoupling OLAP from SQLite WAL eliminates 33.1&times; WAL bloat and yields 5.31&times; higher OLTP throughput at 8 streams.</strong> At 8 streams, Stock SQLite WAL drops to 12,310.6 TPS (p99 1,518.9 &mu;s, 13,571.1 KB WAL), whereas Kairn sustains 65,373.0 TPS (p99 249.5 &mu;s, 410.4 KB flat WAL). Pure-OLTP write capture overhead at 0 OLAP is &minus;2.9% TPS (68,995.9 vs. 71,035.0 TPS).</figcaption>
 </figure>
 
-<h2>4. Hardware-Aware Execution &amp; Isolated Multi-Threaded Allocator</h2>
+<h2>4. Hardware-Aware Execution, Persistent Metal UMA &amp; DuckDB Zero-Copy Scan</h2>
 <figure>
-  <img src="figures/fig_hardware_roofline.png" alt="Metal UMA vs NEON SIMD and BumpArena Scaling">
-  <figcaption><strong>Figure 4. Two-Tier BumpArena accelerates multi-threaded allocation up to 8.9&times; (2T), while per-call Metal UMA pinning trails ARM NEON on low-AI scans.</strong> Verified 16 KB zero-copy Metal wrapping (<code>zero_copy=1</code>) achieves 32.1&ndash;36.6 GB/s vs. 42.1&ndash;47.8 GB/s for ARM NEON due to per-call IOKit GPU page-table pinning, proving why persistent L1 <code>MTLBuffer</code> caching and roofline-gated dispatch are essential.</figcaption>
+  <img src="figures/fig_hardware_roofline.png" alt="Persistent Metal UMA vs NEON SIMD, INT64/Radix Kernels, and BumpArena Scaling">
+  <figcaption><strong>Figure 4. Persistent L1 <code>MTLBuffer</code> pinning unlocks 106.6 GB/s on Apple M1 Pro UMA (2.3&times; over ARM NEON), exact INT64 decimal Metal kernels hit 4.63&times;, and Two-Tier BumpArena scales up to 7.9&times;.</strong> Per-call <code>newBufferWithBytesNoCopy</code> plateaus at 37.5&ndash;38.6 GB/s due to IOKit page-table pinning, whereas persistent L1 caching crosses over NEON at 2M rows and reaches 106.6 GB/s; 64-bucket radix hash <code>GROUP BY</code> reaches 30.9 GB/s (1.63&times; over CPU, exact 64/64 match). Replacing DuckDB's C Appender with a zero-copy Arrow replacement scan (<code>kairn_arrow_scan</code> + <code>projection_pushdown</code>) yields <strong>26.08&times;</strong> geomean speedup (up to <strong>249.33&times;</strong> on <code>COUNT(*)</code>).</figcaption>
 </figure>
 
 <h2>5. Embedded &amp; Raspberry Pi Pareto Tradeoff</h2>
@@ -87,6 +87,9 @@
 
 <h2>6. GPU Profiling Case Study (Synthetic <code>nsys</code> SQLite Trace)</h2>
 <p>On a 203.8 MB synthetic exact-schema NVIDIA Nsight Systems (<code>nsys</code>) SQLite trace (5,000,000 <code>CUPTI_ACTIVITY_KIND_KERNEL</code> rows, 1,000,000 <code>CUPTI_ACTIVITY_KIND_MEMCPY</code> rows, 500,000 <code>NVTX_EVENTS</code> rows, plus <code>StringIds</code>), Kairn matched Stock SQLite identically across 5 official <code>nsys stats</code> queries at <strong>83.1&times;</strong> geomean speedup (DataFusion Substrait) and <strong>108.6&times;</strong> (DuckDB Arrow). On <code>cuda_gpu_kern_sum</code>, even indexed SQLite took <strong>6,101.3 ms</strong> vs. <strong>40.98 ms (148.9&times;)</strong> on Kairn-DataFusion and <strong>20.22 ms (301.7&times;)</strong> on Kairn-DuckDB.</p>
+
+<h2>7. CH-benCHmark Mixed HTAP Evaluation on Apple Silicon</h2>
+<p>On the CH-benCHmark (W=20, 600,000 <code>order_line</code> rows, 58.4 MB indexed SQLite WAL DB), Kairn matched Stock SQLite identically across 10 analytical queries (<strong>47.03&times;</strong> geomean speedup on DataFusion Substrait, up to <strong>125.5&times;</strong> on CH-Q07; <strong>27.17&times;</strong> on DuckDB Arrow). Under concurrent mixed TPC-C OLTP + 8 OLAP streams, Stock SQLite WAL collapses to <strong>219.2 TPS</strong> (p99 8,634.8 &mu;s, 135.4 MB WAL, 0.60 OLAP q/s; peaking at <strong>1,008.3 MB</strong> WAL at 2 streams), whereas Kairn-DataFusion sustains <strong>3,298.3 TPS (15.0&times;)</strong>, <strong>3,283.4 &mu;s</strong> p99 (<strong>2.63&times;</strong> lower), flat <strong>482.8 KB</strong> WAL (<strong>280&times;&ndash;2,054&times;</strong> smaller), and <strong>365.9 OLAP q/s (610&times;)</strong>, while Kairn-DuckDB reaches <strong>516.0 OLAP q/s (860&times;)</strong> at 478.8 KB WAL.</p>
 
 <h2>7. Formal Correctness, Dual-Plugin ABI &amp; Code Coverage</h2>
 <ul>

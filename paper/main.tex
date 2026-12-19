@@ -158,15 +158,17 @@ In the \textbf{pure-OLTP regime (0 concurrent OLAP)} across 5,000 single-row com
   \label{fig:htap}
 \end{figure*}
 
-\subsection{Two-Tier BumpArena Scales 8.9$\times$ Faster; Per-Call Metal Pinning Reveals UMA Bottleneck}
-Figure~\ref{fig:hw} evaluates our Plane~1 memory allocator and Phase~2 hardware-aware Metal/NEON backend. Across 1--8 worker threads performing 200,000 allocations per thread (Figure~\ref{fig:hw}b), our \textbf{Two-Tier \texttt{BumpArena}} with $O(1)$ bulk reset outperforms macOS system \texttt{malloc}/\texttt{free} by \textbf{6.18$\times$} (1T), \textbf{8.89$\times$} (2T: 0.75\,ms vs.\ 6.70\,ms), \textbf{6.62$\times$} (4T), and \textbf{5.67$\times$} (8T: 3.07\,ms vs.\ 17.41\,ms).
+\subsection{Persistent Metal UMA Pinning, INT64/Radix Kernels, BumpArena \& DuckDB Zero-Copy Scan}
+Figure~\ref{fig:hw} evaluates our Plane~1 memory allocator and Phase~2 hardware-aware Metal/NEON backend on Apple M1 Pro. Across 1--8 worker threads performing 200,000 allocations per thread (Figure~\ref{fig:hw}c), our \textbf{Two-Tier \texttt{BumpArena}} with $O(1)$ bulk reset outperforms macOS system \texttt{malloc}/\texttt{free} by \textbf{6.21$\times$} (1T), \textbf{7.86$\times$} (2T: 0.71\,ms vs.\ 5.58\,ms), \textbf{6.52$\times$} (4T), and \textbf{5.49$\times$} (8T: 2.95\,ms vs.\ 16.22\,ms).
 
-Figure~\ref{fig:hw}a reports a critical, candid hardware finding on Apple M1 Pro UMA: aligning Arrow buffers to 16\,KB enables verified zero-copy \texttt{MTLBuffer} wrapping (\texttt{zero\_copy=1}), and \texttt{float4} coalesced Metal shaders improve GPU scan latency by 31\% over scalar Metal kernels. Yet on a low-arithmetic-intensity 3-column FP32 filter-aggregate (0.25\,FLOP/byte), single-core \textbf{ARM NEON} sustains \textbf{42.1--47.8\,GB/s} (9.13\,ms at 32M rows), whereas per-call \texttt{newBufferWithBytesNoCopy} Metal dispatch plateaus at \textbf{32.1--36.6\,GB/s} (11.98\,ms at 32M rows) because macOS IOKit pins pages into the GPU page table on every invocation. This empirically proves two systems rules: (1)~zero-copy eliminates \texttt{memcpy} but \emph{not} GPU page-table pinning, requiring persistent L1 \texttt{MTLBuffer} caching at compaction time; and (2)~roofline-gated dispatch must keep small or low-arithmetic-intensity scans on CPU SIMD.
+Figure~\ref{fig:hw}a demonstrates why \emph{persistent} GPU buffer pinning is essential on Apple Silicon UMA. Aligning Arrow buffers to 16\,KB enables verified zero-copy \texttt{MTLBuffer} wrapping (\texttt{zero\_copy=1}), yet invoking \texttt{newBufferWithBytesNoCopy} per query plateaus at \textbf{37.5--38.6\,GB/s} (10.23\,ms at 32M rows), trailing single-core \textbf{ARM NEON} (\textbf{45--48.3\,GB/s}, 7.94\,ms) because macOS IOKit pins pages into the GPU page table on every call. Caching persistent \texttt{MTLBuffer} handles inside L1 immutable segments eliminates per-call pinning overhead completely: persistent Metal UMA crosses over ARM NEON at \textbf{2M rows} and sustains \textbf{106.2--106.6\,GB/s} (\textbf{2.20$\times$--2.30$\times$} faster than NEON and \textbf{2.77$\times$--3.52$\times$} faster than per-call Metal). Figure~\ref{fig:hw}b further evaluates two exact 64-bit integer Metal kernels at 32M rows (\texttt{bench/hardware\_results.json}): fixed-point \textbf{\texttt{INT64} decimal filter-aggregation} reaches \textbf{99.2\,GB/s} (\textbf{4.63$\times$} faster than CPU, bit-for-bit exact), and a high-occupancy \textbf{64-bucket radix hash \texttt{GROUP BY}} kernel reaches \textbf{30.9\,GB/s} (\textbf{1.63$\times$} faster than CPU, exact across all 64 buckets).
+
+On the DuckDB plugin path, replacing our initial row-by-row DuckDB C Appender materializer with a \textbf{zero-copy Arrow replacement scan} (\texttt{kairn\_arrow\_scan} using \texttt{duckdb\_add\_replacement\_scan}, \texttt{projection\_pushdown}, and \texttt{duckdb\_data\_chunk\_from\_arrow}) yielded a \textbf{26.08$\times$} geometric-mean speedup on 500K rows (\texttt{bench/duckdb\_zerocopy\_results.json}): \textbf{249.33$\times$} on \texttt{COUNT(*)} (0.26\,ms vs.\ 65.30\,ms via zero-column projection pushdown), \textbf{34.81$\times$} on filtered \texttt{SUM} (1.78\,ms vs.\ 62.11\,ms), \textbf{12.93$\times$} on 64-group \texttt{GROUP BY} (4.83\,ms vs.\ 62.52\,ms), and \textbf{4.12$\times$} on text \texttt{GROUP BY} (15.58\,ms vs.\ 64.21\,ms), with exact output parity.
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig_hardware_roofline.pdf}
-  \caption{\textbf{Two-Tier \texttt{BumpArena} accelerates multi-threaded allocation up to 8.9$\times$, while per-call Metal UMA pinning trails ARM NEON on low-AI scans.} (a)~Effective scan bandwidth (GB/s) across 100K--32M rows on Apple M1 Pro comparing ARM NEON FP32 SIMD vs.\ 16\,KB zero-copy \texttt{float4} Metal shaders. (b)~Wall-clock time for 200K allocations/thread across 1--8 threads comparing macOS \texttt{malloc}/\texttt{free} vs.\ our isolated Two-Tier \texttt{BumpArena}.}
+  \caption{\textbf{Persistent L1 \texttt{MTLBuffer} pinning unlocks 106.6\,GB/s on Apple M1 Pro UMA (2.3$\times$ over ARM NEON), exact \texttt{INT64} decimal Metal kernels hit 4.63$\times$, and Two-Tier \texttt{BumpArena} scales up to 7.9$\times$.} (a)~Effective FP32 scan bandwidth (GB/s) across 100K--32M rows comparing ARM NEON, per-call Metal pinning, and persistent L1 Metal pinning (crossover at 2M rows). (b)~Exact 64-bit integer Metal kernels at 32M rows: fixed-point \texttt{INT64} decimal filter-agg (99.2\,GB/s, 4.63$\times$) and 64-bucket radix hash \texttt{GROUP BY} (30.9\,GB/s, 1.63$\times$). (c)~Wall-clock time for 200K allocations/thread across 1--8 threads comparing macOS \texttt{malloc}/\texttt{free} vs.\ Two-Tier \texttt{BumpArena}.}
   \label{fig:hw}
 \end{figure*}
 
@@ -236,6 +238,35 @@ To evaluate \textsc{Kairn} on this workload, we generated a 203.8\,MB synthetic 
 \end{tabular}}
 \end{table}
 
+\subsection{CH-benCHmark Mixed HTAP Evaluation on Apple Silicon}
+To evaluate \textsc{Kairn} under an industry-standard mixed transactional/analytical schema, we implemented the CH-benCHmark \citep{cole2011chbenchmark} ($W=20$ warehouses, 600,000 \texttt{order\_line} rows, 200,000 \texttt{stock} rows, 60,000 \texttt{orders} and \texttt{customer} rows, 58.4\,MB indexed SQLite WAL database; \texttt{bench/ch\_benchmark\_results.json}) running authentic TPC-C transactions (\texttt{New-Order}, \texttt{Payment}, \texttt{Order-Status}) concurrently with 0--8 streams of 10 CH-benCHmark analytical queries (\texttt{Q01, Q03, Q05, Q06, Q07, Q08, Q10, Q12, Q14, Q18}).
+
+On the 10-query analytical suite, both \textsc{Kairn} plugins matched indexed Stock SQLite WAL identically (10/10 exact parity), delivering \textbf{47.03$\times$} geometric-mean speedup on DataFusion Substrait (up to \textbf{125.5$\times$} on \texttt{CH-Q07}: 8.98\,ms vs.\ 1,127.1\,ms) and \textbf{27.17$\times$} on DuckDB Arrow (up to \textbf{67.2$\times$} on \texttt{CH-Q06}). Under concurrent mixed HTAP load (Table~\ref{tab:ch}), Stock SQLite WAL suffers catastrophic checkpoint starvation: at just 2 OLAP streams its \texttt{-wal} file balloons to \textbf{1,008.3\,MB} (17$\times$ larger than the database itself) while completing only 0.77\,OLAP\,q/s, and at 8 streams OLTP collapses to \textbf{219.2\,TPS} (p99 \textbf{8,634.8\,$\mu$s}). By contrast, \textsc{Kairn-DataFusion} holds the WAL flat at \textbf{482.8\,KB} (\textbf{280$\times$} smaller at 8 streams, \textbf{2,054$\times$} smaller at 2 streams), sustaining \textbf{3,298.3\,TPS} (\textbf{15.0$\times$} higher OLTP throughput), \textbf{3,283.4\,$\mu$s} p99 (\textbf{2.63$\times$} lower), and \textbf{365.9\,OLAP\,q/s} (\textbf{610$\times$} higher analytical throughput); \textsc{Kairn-DuckDB} reaches \textbf{516.0\,OLAP\,q/s} (\textbf{860$\times$}) at \textbf{478.8\,KB} WAL.
+
+\begin{table}[t]
+\centering
+\caption{Apple Silicon CH-benCHmark Concurrent HTAP Sweep ($W=20$, 600K \texttt{order\_line} rows; \texttt{bench/ch\_benchmark\_results.json}).}
+\label{tab:ch}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Streams} & \textbf{System} & \textbf{OLTP TPS} & \textbf{p99 ($\mu$s)} & \textbf{Peak WAL} & \textbf{OLAP q/s} \\
+\midrule
+2 & Stock SQLite WAL & 3,542.6 & 3,778.9 & 1,008.3\,MB & 0.77 \\
+2 & Kairn-DataFusion & \textbf{4,196.4} & 2,372.8 & \textbf{490.9\,KB} & 302.9 \\
+2 & Kairn-DuckDB & \textbf{4,307.8} & \textbf{2,252.3} & \textbf{486.9\,KB} & \textbf{327.6} \\
+\midrule
+4 & Stock SQLite WAL & 1,333.8 & 2,105.9 & 477.3\,MB & 0.78 \\
+4 & Kairn-DataFusion & \textbf{3,458.8} & 2,820.9 & \textbf{486.9\,KB} & 321.3 \\
+4 & Kairn-DuckDB & 2,799.7 & 4,772.4 & \textbf{490.9\,KB} & \textbf{425.7} \\
+\midrule
+8 & Stock SQLite WAL & 219.2 & 8,634.8 & 135.4\,MB & 0.60 \\
+8 & Kairn-DataFusion & \textbf{3,298.3} & \textbf{3,283.4} & \textbf{482.8\,KB} & 365.9 \\
+8 & Kairn-DuckDB & 1,455.9 & 13,252.3 & \textbf{478.8\,KB} & \textbf{516.0} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
 \section{Related Work}
 \paragraph{Embedded Analytical Engines.} DuckDB \citep{raasveldt2019duckdb}, Apache DataFusion \citep{lamb2024datafusion}, and Meta Velox \citep{pedreira2022velox} deliver vectorized columnar OLAP performance in-process. \textsc{Kairn} treats these engines as swappable execution plugins behind a uniform Substrait/Arrow C-ABI rather than forcing applications to abandon SQLite's OLTP engine or SQL layer.
 
@@ -246,11 +277,11 @@ To evaluate \textsc{Kairn} on this workload, we generated a 203.8\,MB synthetic 
 \section{Discussion, Conclusion, and Next Steps}
 \paragraph{Architectural Synthesis.} Three findings govern practical embedded HTAP: (1)~SQLite acceleration must intercept above the VDBE via a C-API shim because \texttt{xBestIndex} blocks join/aggregate pushdown; (2)~strict two-plane separation keeps custom allocators, EBR, and compaction decoupled from pluggable Substrait engines; and (3)~decoupling analytical snapshots from SQLite WAL read-marks simultaneously delivers 20--700$\times$ OLAP speedups and protects OLTP throughput under heavy HTAP concurrency.
 
-\paragraph{Limitations \& Scope Boundaries.} Our current v1 prototype intentionally fails closed to SQLite for \texttt{WITHOUT ROWID} tables, external multi-process writers, recursive CTEs, and columns containing mixed incompatible storage classes. Additionally, our DuckDB plugin currently materializes Arrow batches via DuckDB's C Appender rather than zero-copy Arrow table functions, and our Metal plugin currently implements fused FP32 filter-aggregation rather than full multi-way GPU joins.
+\paragraph{Limitations \& Scope Boundaries.} Our current v1 prototype intentionally fails closed to SQLite for \texttt{WITHOUT ROWID} tables, external multi-process writers, recursive CTEs, and columns containing mixed incompatible storage classes. Additionally, our Metal UMA backend currently accelerates fused FP32/INT64 filter-aggregations and 64-bucket radix hash \texttt{GROUP BY} rather than arbitrary multi-way GPU hash joins.
 
-\paragraph{Conclusion.} \textsc{Kairn} demonstrates that embedded applications do not need to choose between SQLite's simplicity and modern vectorized analytics. By combining modern LTAP-style storage decoupling, savepoint-safe post-WAL capture, 3-tier dynamic-typing guards, an isolated Two-Tier BumpArena/EBR allocator, and a cross-language Substrait C-ABI, \textsc{Kairn} achieves 24.8$\times$ geomean OLAP speedup, 5.31$\times$ higher OLTP throughput under 8-stream HTAP, zero WAL starvation, and formally model-checked safety invariants.
+\paragraph{Conclusion.} \textsc{Kairn} demonstrates that desktop and embedded applications do not need to choose between SQLite's single-file simplicity and modern vectorized analytics. By combining modern LTAP-style storage decoupling, savepoint-safe post-WAL capture, 3-tier dynamic-typing guards, an isolated Two-Tier BumpArena/EBR allocator, and a cross-language Substrait/Arrow C-ABI (with persistent Metal UMA kernels and zero-copy DuckDB Arrow replacement scans), \textsc{Kairn} achieves 24.8$\times$--47.0$\times$ geomean OLAP speedup across TPC-H and CH-benCHmark, up to 15.0$\times$ higher TPC-C OLTP throughput and 610$\times$--860$\times$ higher OLAP throughput under 8-stream CH-benCHmark HTAP, zero WAL starvation, and formally model-checked safety invariants.
 
-\paragraph{Next Steps.} Immediate engineering priorities are: (1)~caching persistent \texttt{MTLBuffer} handles inside L1 immutable segments at compaction time to eliminate per-call IOKit pinning overhead and extend Metal kernels to fixed-point \texttt{INT64} decimals and radix hash aggregation; (2)~integrating DuckDB's zero-copy Arrow scan replacement to eliminate appender copy overhead; and (3)~scaling evaluation to full CH-benCHmark SF=10 on both Apple Silicon and x86\_64 AVX-512 Linux servers with hardware PMU counters.
+\paragraph{Next Steps.} Immediate engineering priorities are: (1)~extending our Metal UMA peer backend from radix \texttt{GROUP BY} to multi-way GPU hash joins over persistent L1 segments; (2)~adding shared-memory cross-process CDC invalidation for multi-process SQLite writers; and (3)~evaluating cross-platform x86\_64 AVX-512 Linux deployments with hardware PMU counters.
 
 \section*{Impact Statement}
 \paragraph{Practical Impact.} Enabling fast, isolated HTAP directly inside embedded SQLite lowers the architectural barrier for edge analytics, local-first software, and privacy-preserving on-device telemetry without requiring separate OLAP daemons or fragile ETL pipelines.
