@@ -69,7 +69,7 @@ Each subsystem directory contains its own `AGENTS.md` documenting local invarian
 - `tla/` — Formal TLA+ specification (`SqliteLtapSI.tla` / `.cfg`).
 - `bench/` — Reproducible TPC-H, HTAP concurrency, hardware roofline, and 4-tier Pareto benchmarks.
 - `cmake/` — Raspberry Pi OS 64-bit (`aarch64-linux-gnu`) cross-compilation toolchain.
-- `paper/` — Research manuscript ([kairn_paper.pdf](paper/kairn_paper.pdf), [index.html](paper/index.html), LaTeX source, figures, and `claims.json` provenance).
+- `paper/` — Research manuscript ([kairnsdb_paper.pdf](paper/kairnsdb_paper.pdf), [index.html](paper/index.html), LaTeX source, figures, and `claims.json` provenance).
 
 ## Quickstart
 
@@ -99,3 +99,14 @@ cmake --build build-rpi --target sqlite_ltap kairn_micro
 
 ## License
 MIT License — Copyright (c) 2026 Keshav Singh. See [LICENSE](LICENSE).
+
+---
+
+## AI & Agentic Engineering Disclosure
+
+KairnsDB was designed by **Keshav Singh** as system architect and implemented collaboratively with **Google Antigravity (Gemini)** using a structured, verification-first multi-agent workflow:
+
+- **Adversarial Architecture Arena**: Three independent specialist subagents (LTAP Storage, Substrait Query Engine, and Hardware/Allocator) proposed competing designs that were stress-tested by two adversarial critics (Correctness Saboteur and Systems Rigor Auditor) to surface SQLite edge cases (savepoint rollback semantics, post-WAL commit publication, dynamic-typing hazards, and WAL read-mark starvation) prior to implementation.
+- **Bounded Empirical Hill-Climbing**: Engine selection, persistent Apple Metal UMA buffer pinning, DuckDB zero-copy Arrow replacement scans, and the 4-tier Raspberry Pi Pareto frontier (`KairnsDB-Micro` / `DataFusion-Lite` / `KairnsDB-Hybrid`) were driven by iterative, benchmark-gated hill-climbing rather than speculative design.
+- **Automated Verification Loop**: Every core invariant and performance claim was validated mechanically via a 6,000-query SQLite grammar fuzzer + SQLancer TLP/NoREC differential oracles (0 silent divergences), formal TLA+ TLC model checking (195,874 states, 0 errors), live `dlopen` dual-plugin C++20 tests, and ≥90% `llvm-cov` source coverage, with all paper metrics traced directly to raw logs in `bench/` and `paper/claims.json`.
+- **Modular Agent Context**: Every subsystem directory ships a local `AGENTS.md` (indexed by root [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md)) so both human contributors and coding agents can safely extend KairnsDB while preserving its safety invariants.
