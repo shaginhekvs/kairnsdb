@@ -117,6 +117,8 @@ Figure~\ref{fig:olap} and Table~\ref{tab:bakeoff} summarize our 34-query empiric
 
 Two negative empirical findings validate our design: (1)~\textbf{Arrow Acero 26.0.1} fails \textbf{0/34} standard Substrait plans, rejecting \texttt{substrait::ReadRel::projection} even on simple single-table scans; (2)~\textbf{DuckDB \texttt{sqlite\_scanner}} passes only \textbf{13/34} queries (mapping SQLite \texttt{DECIMAL} columns to \texttt{VARCHAR}, triggering \texttt{sum(VARCHAR)} binder errors), runs 5.8$\times$ slower than LTAP Arrow, and crashed with \texttt{SIGBUS} (exit code 138) under concurrent WAL writes. Conversely, Stock SQLite beats both columnar engines on the 5-row \texttt{UNION ALL} query (0.09\,ms vs.\ 0.46\,ms), empirically validating our router's minimum-row threshold.
 
+\paragraph{Scaling to TPC-H SF=1 (6.0M Rows).} To confirm scaling beyond SF=0.25, we additionally ran all 22 TPC-H queries at \textbf{SF=1} (6,001,215 \texttt{lineitem} rows, 1,500,000 \texttt{orders} rows; \texttt{tests/test\_tpch\_sf1.py}). Both Plane~2 backends passed \textbf{22/22} with \textbf{22/22} exact row matches at \textbf{28.26\,ms} geomean (DataFusion Substrait) and \textbf{22.40\,ms} geomean (DuckDB Arrow). Across the 11 queries Stock SQLite WAL completed within a 20\,s budget (geomean 841.5\,ms; 5 additional queries—Q05, Q17, Q19, Q20, Q21—timed out past 20\,s in SQLite while finishing in 15--106\,ms on \textsc{Kairn}), \textsc{Kairn} widened its paired geometric-mean speedup to \textbf{34.3$\times$} (DataFusion Substrait, max \textbf{511.2$\times$} on Q02) and \textbf{43.6$\times$} (DuckDB Arrow, max \textbf{485.4$\times$}).
+
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig_olap_speedup.pdf}

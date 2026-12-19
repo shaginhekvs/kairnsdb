@@ -1,4 +1,4 @@
-.PHONY: all build test fuzz coverage datafusion datafusion-lite bench paper clean
+.PHONY: all build test test-sf1 fuzz coverage datafusion datafusion-lite bench paper clean
 
 all: build
 
@@ -12,6 +12,9 @@ test: build
 
 fuzz:
 	bench/engine-bakeoff/.venv/bin/python tests/fuzz/sqlite_fuzzer.py
+
+test-sf1:
+	bench/engine-bakeoff/.venv/bin/python tests/test_tpch_sf1.py
 
 datafusion:
 	cd plugins/datafusion && cargo build --release

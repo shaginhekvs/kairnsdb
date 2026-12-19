@@ -1,0 +1,414 @@
+{
+  "scale_factor": 1.0,
+  "lineitem_rows": 6001215,
+  "orders_rows": 1500000,
+  "datafusion_substrait_passed": "22/22",
+  "duckdb_arrow_passed": "22/22",
+  "exact_row_matches": "22/22",
+  "datafusion_substrait_geomean_ms": 28.26,
+  "duckdb_arrow_geomean_ms": 22.4,
+  "sqlite_wal_completed": 11,
+  "sqlite_wal_geomean_ms": 841.5,
+  "paired_df_geomean_speedup": 34.3,
+  "paired_df_max_speedup": 511.2,
+  "paired_dd_geomean_speedup": 43.6,
+  "paired_dd_max_speedup": 485.4,
+  "per_query": {
+    "Q01": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 48.7,
+        "rows": 4
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 106.3,
+        "rows": 4,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 427.55,
+        "rows": 0
+      }
+    },
+    "Q02": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 16.85,
+        "rows": 100
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 16.0,
+        "rows": 100,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 8179.19,
+        "rows": 100
+      }
+    },
+    "Q03": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 18.35,
+        "rows": 10
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 13.75,
+        "rows": 10,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 897.41,
+        "rows": 0
+      }
+    },
+    "Q04": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 15.53,
+        "rows": 5
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 14.57,
+        "rows": 5,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 101.37,
+        "rows": 0
+      }
+    },
+    "Q05": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 20.62,
+        "rows": 5
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 42.04,
+        "rows": 5,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": true,
+        "err": "TIMEOUT(>20s)"
+      }
+    },
+    "Q06": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 13.66,
+        "rows": 1
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 14.56,
+        "rows": 1,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 561.84,
+        "rows": 1
+      }
+    },
+    "Q07": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 17.33,
+        "rows": 4
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 87.99,
+        "rows": 4,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": false,
+        "err": "near \"FROM\": synta"
+      }
+    },
+    "Q08": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 24.17,
+        "rows": 2
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 17.87,
+        "rows": 2,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": false,
+        "err": "near \"FROM\": synta"
+      }
+    },
+    "Q09": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 61.86,
+        "rows": 175
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 57.51,
+        "rows": 175,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": false,
+        "err": "near \"FROM\": synta"
+      }
+    },
+    "Q10": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 36.5,
+        "rows": 20
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 45.22,
+        "rows": 20,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 1222.58,
+        "rows": 0
+      }
+    },
+    "Q11": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 5.94,
+        "rows": 1048
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 6.41,
+        "rows": 1048,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 2236.32,
+        "rows": 1048
+      }
+    },
+    "Q12": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 24.67,
+        "rows": 2
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 42.26,
+        "rows": 2,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 1410.96,
+        "rows": 0
+      }
+    },
+    "Q13": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 67.0,
+        "rows": 42
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 26.54,
+        "rows": 42,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": false,
+        "err": "near \"(\": syntax e"
+      }
+    },
+    "Q14": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 12.35,
+        "rows": 1
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 9.02,
+        "rows": 1,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": false,
+        "err": "near \"'1995-09-01'"
+      }
+    },
+    "Q15": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 9.85,
+        "rows": 1
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 10.19,
+        "rows": 1,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 474.55,
+        "rows": 0
+      }
+    },
+    "Q16": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 20.07,
+        "rows": 18314
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 17.71,
+        "rows": 18314,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 274.68,
+        "rows": 18314
+      }
+    },
+    "Q17": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 17.11,
+        "rows": 1
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 73.79,
+        "rows": 1,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": true,
+        "err": "TIMEOUT(>20s)"
+      }
+    },
+    "Q18": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 41.02,
+        "rows": 57
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 176.76,
+        "rows": 57,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": true,
+        "median_ms": 1667.06,
+        "rows": 57
+      }
+    },
+    "Q19": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 44.99,
+        "rows": 1
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 31.2,
+        "rows": 1,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": true,
+        "err": "TIMEOUT(>20s)"
+      }
+    },
+    "Q20": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 14.97,
+        "rows": 186
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 23.77,
+        "rows": 186,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": true,
+        "err": "TIMEOUT(>20s)"
+      }
+    },
+    "Q21": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 40.47,
+        "rows": 100
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 105.75,
+        "rows": 100,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": true,
+        "err": "TIMEOUT(>20s)"
+      }
+    },
+    "Q22": {
+      "duckdb_arrow": {
+        "ok": true,
+        "median_ms": 17.68,
+        "rows": 7
+      },
+      "datafusion_substrait": {
+        "ok": true,
+        "median_ms": 8.27,
+        "rows": 7,
+        "row_match": true
+      },
+      "sqlite_wal": {
+        "ok": false,
+        "timeout": false,
+        "err": "near \"FROM\": synta"
+      }
+    }
+  }
+}

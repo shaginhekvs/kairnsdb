@@ -55,6 +55,12 @@
       "claim": "Kairn-Micro (C++20 NEON) compiles to 0.085 MB (87 KB) stripped (654.1x smaller than DuckDB 55.73 MB, 158.2x smaller than DataFusion-Lite 13.48 MB), initializes in 0.438 ms, peaks at 44.16 MB RSS (3.92 MB pool peak), matches 200/200 randomized SPJGA differential queries (0 divergences), achieves 6.10x geomean speedup (max 39.44x), and measures 92.66% llvm-cov line coverage (91.30% function coverage). DataFusion-Lite (opt-level=z + thin LTO + strip) shrinks binary size by 81.9% (74.58 MB -> 13.48 MB, 1.903 ms cold-start, 434.12 MB peak RSS), Pareto-dominating DuckDB 2.0 (55.73 MB, 7.837 ms, 437.83 MB RSS).",
       "source": "bench/pareto_tiers_results.json + bench/pareto_micro_results.json + bench/micro_coverage_report.txt",
       "status": "VERIFIED"
+    },
+    {
+      "id": "C10_TPCH_SF1_SCALING",
+      "claim": "At TPC-H SF=1 (6,001,215 lineitem rows, 1,500,000 orders rows), both DataFusion Substrait (28.26 ms geomean) and DuckDB Arrow (22.40 ms geomean) pass 22/22 with 22/22 exact row matches; across the 11 queries Stock SQLite WAL completes within 20 s (841.5 ms geomean; 5 more time out >20 s), Kairn achieves 34.3x (DataFusion Substrait, max 511.2x on Q02) and 43.6x (DuckDB Arrow, max 485.4x) paired geometric-mean speedup.",
+      "source": "tests/test_tpch_sf1.py + bench/tpch_sf1_results.json",
+      "status": "VERIFIED"
     }
   ]
 }

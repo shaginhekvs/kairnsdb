@@ -65,6 +65,7 @@
     <tr><td>Arrow Acero 26.0.1 (Substrait)</td><td>0 / 34</td><td>&mdash;</td><td>&mdash;</td><td>Rejects <code>ReadRel::projection</code></td></tr>
   </tbody>
 </table>
+<p><strong>TPC-H SF=1 Scaling (6,001,215 <code>lineitem</code> rows):</strong> Both DataFusion Substrait (<strong>28.26 ms</strong> geomean) and DuckDB Arrow (<strong>22.40 ms</strong> geomean) passed <strong>22/22</strong> with <strong>22/22</strong> exact row matches, widening paired geometric-mean speedup over Stock SQLite WAL (841.5 ms geomean on 11 completed queries; 5 more timed out &gt;20 s) to <strong>34.3&times;</strong> (DataFusion, max <strong>511.2&times;</strong> on Q02) and <strong>43.6&times;</strong> (DuckDB, max <strong>485.4&times;</strong>).</p>
 
 <h2>3. HTAP Concurrency Isolation &amp; WAL Starvation</h2>
 <figure>

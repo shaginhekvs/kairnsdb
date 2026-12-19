@@ -12,4 +12,6 @@
 
 ## Commands
 - `make test` — Runs `test_sqlite_ltap` and the 200-query `bench_kairn_pareto` differential oracle.
+- `make test-sf1` — Runs `tests/test_tpch_sf1.py` (all 22 TPC-H SF=1 queries, 6.0M `lineitem` rows).
+- `make fuzz` — Runs `tests/fuzz/sqlite_fuzzer.py` (6,000-query SQLite grammar fuzzer + SQLancer TLP/NoREC).
 - `make coverage` — Runs AppleClang `llvm-cov` reports for `include/`, `src/`, and `plugins/micro_simd/`.
