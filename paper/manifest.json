@@ -1,0 +1,24 @@
+{
+  "figures": [
+    {
+      "file": "paper/figures/fig_architecture.pdf",
+      "source": "paper/scripts/generate_arch_fig.py"
+    },
+    {
+      "file": "paper/figures/fig_olap_speedup.pdf",
+      "source": "/Users/keshavsingh/.gemini/antigravity/brain/c2aa4dfe-6334-410d-ac43-08b7d5c8a9a3/.system_generated/tasks/task-86.log"
+    },
+    {
+      "file": "paper/figures/fig_htap_concurrency.pdf",
+      "source": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/full_bench_results.json"
+    },
+    {
+      "file": "paper/figures/fig_hardware_roofline.pdf",
+      "source": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/hardware_results.json"
+    },
+    {
+      "file": "paper/figures/fig_pareto_embedded.pdf",
+      "source": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/bench/pareto_tiers_results.json"
+    }
+  ]
+}

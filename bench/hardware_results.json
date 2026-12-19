@@ -1,0 +1,18 @@
+{
+  "metal_vs_simd_sweep": [
+    {"n": 100000, "bytes_mb": 1.2, "neon_ms": 0.025083, "neon_gbps": 47.8412, "metal_ms": 0.416583, "metal_gbps": 2.88058, "auto_ms": 0.026791, "auto_used_metal": 0, "zero_copy": 1},
+    {"n": 500000, "bytes_mb": 6, "neon_ms": 0.1525, "neon_gbps": 39.3443, "metal_ms": 0.705917, "metal_gbps": 8.49958, "auto_ms": 0.146792, "auto_used_metal": 0, "zero_copy": 1},
+    {"n": 1000000, "bytes_mb": 12, "neon_ms": 0.2695, "neon_gbps": 44.5269, "metal_ms": 0.763166, "metal_gbps": 15.724, "auto_ms": 0.281958, "auto_used_metal": 0, "zero_copy": 1},
+    {"n": 2000000, "bytes_mb": 24, "neon_ms": 0.583917, "neon_gbps": 41.1017, "metal_ms": 0.960291, "metal_gbps": 24.9924, "auto_ms": 0.5475, "auto_used_metal": 0, "zero_copy": 1},
+    {"n": 4000000, "bytes_mb": 48, "neon_ms": 1.04525, "neon_gbps": 45.922, "metal_ms": 1.31108, "metal_gbps": 36.6109, "auto_ms": 1.12154, "auto_used_metal": 1, "zero_copy": 1},
+    {"n": 8000000, "bytes_mb": 96, "neon_ms": 2.18479, "neon_gbps": 43.9401, "metal_ms": 2.76008, "metal_gbps": 34.7816, "auto_ms": 2.16883, "auto_used_metal": 1, "zero_copy": 1},
+    {"n": 16000000, "bytes_mb": 192, "neon_ms": 4.3885, "neon_gbps": 43.7507, "metal_ms": 5.529, "metal_gbps": 34.726, "auto_ms": 5.33038, "auto_used_metal": 1, "zero_copy": 1},
+    {"n": 32000000, "bytes_mb": 384, "neon_ms": 9.12767, "neon_gbps": 42.0699, "metal_ms": 11.9808, "metal_gbps": 32.0514, "auto_ms": 11.2373, "auto_used_metal": 1, "zero_copy": 1}
+  ],
+  "allocator_bench": [
+    {"threads": 1, "malloc_ms": 4.49329, "bump_arena_ms": 0.727583, "speedup": 6.17564},
+    {"threads": 2, "malloc_ms": 6.699, "bump_arena_ms": 0.753958, "speedup": 8.88511},
+    {"threads": 4, "malloc_ms": 10.8851, "bump_arena_ms": 1.64333, "speedup": 6.62378},
+    {"threads": 8, "malloc_ms": 17.4146, "bump_arena_ms": 3.07108, "speedup": 5.6705}
+  ]
+}

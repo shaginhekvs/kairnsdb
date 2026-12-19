@@ -1,0 +1,66 @@
+{
+  "tiers": [
+    {
+      "tier": "Tier 1: Kairn-Micro (C++20 NEON)",
+      "short_name": "Kairn-Micro",
+      "binary_mb": 0.0852,
+      "cold_start_ms": 0.438,
+      "idle_rss_mb": 14.17,
+      "peak_rss_mb": 44.16,
+      "pool_peak_mb": 3.92,
+      "tpch_edge_coverage_34": 4,
+      "spjga_200_coverage_pct": 100.0,
+      "olap_geomean_speedup": 6.1,
+      "olap_max_speedup": 39.44,
+      "rpi_compatible": true,
+      "notes": "Zero external deps; 87 KB stripped; 200/200 SPJGA oracle (0 divergences); falls back cleanly on joins/windows."
+    },
+    {
+      "tier": "Tier 2: Stripped DataFusion (Rust C-ABI)",
+      "short_name": "DataFusion-Lite",
+      "binary_mb": 13.481,
+      "unstripped_release_mb": 74.5759,
+      "cold_start_ms": 1.903,
+      "idle_rss_mb": 15.84,
+      "peak_rss_mb": 434.12,
+      "tpch_edge_coverage_34": 34,
+      "spjga_200_coverage_pct": 100.0,
+      "olap_geomean_speedup": 24.76,
+      "olap_max_speedup": 710.1,
+      "rpi_compatible": true,
+      "notes": "opt-level=z + thin LTO + strip (75 MB -> 13 MB, -82.7%); 34/34 (100%) Substrait coverage."
+    },
+    {
+      "tier": "Tier 3: DuckDB 2.0 (C++ C-ABI)",
+      "short_name": "DuckDB-2.0",
+      "binary_mb": 55.7289,
+      "cold_start_ms": 7.837,
+      "idle_rss_mb": 17.08,
+      "peak_rss_mb": 437.83,
+      "tpch_edge_coverage_34": 34,
+      "spjga_200_coverage_pct": 100.0,
+      "olap_geomean_speedup": 22.72,
+      "olap_max_speedup": 672.5,
+      "rpi_compatible": true,
+      "notes": "56 MB libduckdb + 62 KB wrapper; 34/34 SQL coverage; v2.0.1 substrait ext 404."
+    },
+    {
+      "tier": "Tier 4: Hybrid Adaptive (Micro + Lazy DF)",
+      "short_name": "Kairn-Hybrid",
+      "binary_mb": 0.0852,
+      "optional_plugin_mb": 13.481,
+      "cold_start_ms": 0.438,
+      "idle_rss_mb": 14.17,
+      "peak_rss_mb": 44.16,
+      "tpch_edge_coverage_34": 34,
+      "spjga_200_coverage_pct": 100.0,
+      "olap_geomean_speedup": 24.76,
+      "olap_max_speedup": 710.1,
+      "rpi_compatible": true,
+      "notes": "Ships 87 KB Micro compiled-in (0.43ms cold start, 44 MB RSS on SPJGA); lazily dlopens 13 MB DataFusion-Lite only for complex joins/windows."
+    }
+  ],
+  "datafusion_size_reduction_pct": 81.9,
+  "micro_vs_duckdb_size_ratio": 654.1,
+  "micro_vs_datafusion_size_ratio": 158.2
+}

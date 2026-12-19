@@ -1,0 +1,607 @@
+#include "ltap_shim.hpp"
+
+#include <dlfcn.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstring>
+
+namespace ltap {
+
+namespace {
+
+std::string upper_trim(const std::string& s) {
+  size_t i = 0;
+  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+  std::string out = s.substr(i);
+  for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return out;
+}
+
+ValueType infer_declared_type(const char* decl) {
+  if (!decl) return ValueType::kNull;
+  std::string u = upper_trim(decl);
+  if (u.find("INT") != std::string::npos) return ValueType::kInt64;
+  if (u.find("REAL") != std::string::npos || u.find("FLOA") != std::string::npos ||
+      u.find("DOUB") != std::string::npos || u.find("DEC") != std::string::npos ||
+      u.find("NUM") != std::string::npos)
+    return ValueType::kDouble;
+  if (u.find("CHAR") != std::string::npos || u.find("CLOB") != std::string::npos ||
+      u.find("TEXT") != std::string::npos || u.find("DATE") != std::string::npos)
+    return ValueType::kText;
+  if (u.find("BLOB") != std::string::npos) return ValueType::kBlob;
+  return ValueType::kNull;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// LoadedPlugin (dlopen C-ABI)
+// ---------------------------------------------------------------------------
+LoadedPlugin::~LoadedPlugin() { unload(); }
+
+bool LoadedPlugin::load(const std::string& dylib_path, const std::string& config_json,
+                        std::string& err) {
+  unload();
+  dl_handle = dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!dl_handle) {
+    err = dlerror() ? dlerror() : "dlopen failed";
+    return false;
+  }
+  auto init_fn = reinterpret_cast<sqlite_ltap_plugin_init_fn>(
+      dlsym(dl_handle, "sqlite_ltap_plugin_init"));
+  if (!init_fn) {
+    err = "missing symbol sqlite_ltap_plugin_init";
+    unload();
+    return false;
+  }
+  int rc = init_fn(config_json.c_str(), &engine, &vtable);
+  if (rc != 0 || !engine || !vtable.get_capabilities) {
+    err = "sqlite_ltap_plugin_init returned error";
+    unload();
+    return false;
+  }
+  caps = vtable.get_capabilities(engine);
+  if (caps.abi_version != SQLITE_LTAP_PLUGIN_ABI_VERSION) {
+    err = "plugin ABI version mismatch";
+    unload();
+    return false;
+  }
+  return true;
+}
+
+void LoadedPlugin::unload() {
+  if (engine && vtable.destroy_engine) {
+    vtable.destroy_engine(engine);
+  }
+  engine = nullptr;
+  vtable = {};
+  caps = {};
+  if (dl_handle) {
+    dlclose(dl_handle);
+    dl_handle = nullptr;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// LtapStmt
+// ---------------------------------------------------------------------------
+LtapStmt::LtapStmt(LtapConnection& conn, std::string sql)
+    : conn_(conn), sql_(std::move(sql)) {}
+
+LtapStmt::~LtapStmt() {
+  release_arrow_state();
+  if (compiled_plan_ && conn_.plugin() && conn_.plugin()->vtable.destroy_plan) {
+    conn_.plugin()->vtable.destroy_plan(conn_.plugin()->engine, compiled_plan_);
+    compiled_plan_ = nullptr;
+  }
+  if (sqlite_stmt_) {
+    sqlite3_finalize(sqlite_stmt_);
+    sqlite_stmt_ = nullptr;
+  }
+}
+
+void LtapStmt::release_arrow_state() {
+  if (batch_active_ && cur_batch_.release) {
+    cur_batch_.release(&cur_batch_);
+  }
+  batch_active_ = false;
+  cur_row_in_batch_ = -1;
+  if (schema_active_ && schema_.release) {
+    schema_.release(&schema_);
+  }
+  schema_active_ = false;
+  if (stream_active_ && stream_.release) {
+    stream_.release(&stream_);
+  }
+  stream_active_ = false;
+  olap_executed_ = false;
+}
+
+int LtapStmt::prepare() {
+  uint64_t caps = conn_.plugin() ? conn_.plugin()->caps.capability_flags : 0;
+  auto manifest = conn_.store().current_manifest();
+  bool dirty = conn_.is_in_dirty_transaction();
+  bool ext_writer = conn_.is_external_writer_detected();
+
+  route_ = conn_.router().route(sql_, *manifest, dirty, ext_writer, caps);
+  if (route_.decision == RouteDecision::kRouteToOlap && conn_.plugin()) {
+    char* err_msg = nullptr;
+    int rc = -1;
+    if (conn_.plugin()->vtable.compile_sql) {
+      rc = conn_.plugin()->vtable.compile_sql(conn_.plugin()->engine,
+                                              route_.normalized_sql.c_str(),
+                                              &compiled_plan_, &err_msg);
+    }
+    if (rc == 0 && compiled_plan_) {
+      is_olap_ = true;
+      if (err_msg && conn_.plugin()->vtable.free_error)
+        conn_.plugin()->vtable.free_error(conn_.plugin()->engine, err_msg);
+      return SQLITE_OK;
+    }
+    if (err_msg && conn_.plugin()->vtable.free_error)
+      conn_.plugin()->vtable.free_error(conn_.plugin()->engine, err_msg);
+    // Fail-closed to stock SQLite if plugin cannot compile the query!
+    route_.decision = RouteDecision::kFallbackToSqlite;
+    route_.reason = FallbackReason::kBackendLacksCapability;
+  }
+
+  is_olap_ = false;
+  return sqlite3_prepare_v2(conn_.raw_db(), sql_.c_str(),
+                            static_cast<int>(sql_.size()), &sqlite_stmt_, nullptr);
+}
+
+int LtapStmt::bind_int64(int idx, int64_t val) {
+  auto it = prev_bind_types_.find(idx);
+  if (it != prev_bind_types_.end() && it->second != ValueType::kInt64) bind_types_changed_ = true;
+  auto cur = bindings_.find(idx);
+  if (cur != bindings_.end() && cur->second.type != ValueType::kInt64) bind_types_changed_ = true;
+  bindings_[idx] = RowValue::make_int(val);
+  if (!is_olap_ && sqlite_stmt_) return sqlite3_bind_int64(sqlite_stmt_, idx, val);
+  return SQLITE_OK;
+}
+
+int LtapStmt::bind_double(int idx, double val) {
+  auto it = prev_bind_types_.find(idx);
+  if (it != prev_bind_types_.end() && it->second != ValueType::kDouble) bind_types_changed_ = true;
+  auto cur = bindings_.find(idx);
+  if (cur != bindings_.end() && cur->second.type != ValueType::kDouble) bind_types_changed_ = true;
+  bindings_[idx] = RowValue::make_double(val);
+  if (!is_olap_ && sqlite_stmt_) return sqlite3_bind_double(sqlite_stmt_, idx, val);
+  return SQLITE_OK;
+}
+
+int LtapStmt::bind_text(int idx, const std::string& val) {
+  auto it = prev_bind_types_.find(idx);
+  if (it != prev_bind_types_.end() && it->second != ValueType::kText) bind_types_changed_ = true;
+  auto cur = bindings_.find(idx);
+  if (cur != bindings_.end() && cur->second.type != ValueType::kText) bind_types_changed_ = true;
+  bindings_[idx] = RowValue::make_text(val);
+  if (!is_olap_ && sqlite_stmt_)
+    return sqlite3_bind_text(sqlite_stmt_, idx, val.c_str(), static_cast<int>(val.size()),
+                             SQLITE_TRANSIENT);
+  return SQLITE_OK;
+}
+
+int LtapStmt::bind_null(int idx) {
+  auto it = prev_bind_types_.find(idx);
+  if (it != prev_bind_types_.end() && it->second != ValueType::kNull) bind_types_changed_ = true;
+  auto cur = bindings_.find(idx);
+  if (cur != bindings_.end() && cur->second.type != ValueType::kNull) bind_types_changed_ = true;
+  bindings_[idx] = RowValue::make_null();
+  if (!is_olap_ && sqlite_stmt_) return sqlite3_bind_null(sqlite_stmt_, idx);
+  return SQLITE_OK;
+}
+
+int LtapStmt::execute_olap() {
+  // Saboteur #8: if bind storage classes drifted across sqlite3_reset, fail-closed to SQLite!
+  if (bind_types_changed_) {
+    is_olap_ = false;
+    route_.decision = RouteDecision::kFallbackToSqlite;
+    route_.reason = FallbackReason::kBindTypeDrift;
+    int rc = sqlite3_prepare_v2(conn_.raw_db(), sql_.c_str(),
+                                static_cast<int>(sql_.size()), &sqlite_stmt_, nullptr);
+    if (rc != SQLITE_OK) return rc;
+    for (const auto& [idx, v] : bindings_) {
+      if (v.type == ValueType::kInt64) sqlite3_bind_int64(sqlite_stmt_, idx, v.i64);
+      else if (v.type == ValueType::kDouble) sqlite3_bind_double(sqlite_stmt_, idx, v.f64);
+      else if (v.type == ValueType::kText)
+        sqlite3_bind_text(sqlite_stmt_, idx, v.str.c_str(), static_cast<int>(v.str.size()),
+                          SQLITE_TRANSIENT);
+      else sqlite3_bind_null(sqlite_stmt_, idx);
+    }
+    return SQLITE_OK;
+  }
+
+  for (const auto& [idx, v] : bindings_) prev_bind_types_[idx] = v.type;
+
+  // Strict RYOW mode waits until applier catches up to last_committed_lsn
+  if (conn_.router().config().strict_ryow) {
+    conn_.store().wait_for_lsn(conn_.last_committed_lsn(), 5000);
+  }
+
+  EpochManager::ReadGuard ebr_guard(conn_.store().epoch_manager());
+  auto manifest = conn_.store().current_manifest();
+
+  SnapshotToken snap{};
+  snap.snapshot_lsn = manifest->snapshot_lsn;
+  snap.wal_mx_frame = manifest->wal_mx_frame;
+  snap.wal_salt1 = manifest->wal_salt1;
+  snap.wal_salt2 = manifest->wal_salt2;
+  snap.table_provider_ctx = &conn_.store();
+  snap.open_table_stream = &LtapStore::c_open_table_stream;
+
+  char* err_msg = nullptr;
+  conn_.register_active_stmt(this);
+  int rc = conn_.plugin()->vtable.execute(conn_.plugin()->engine, compiled_plan_,
+                                          &snap, &stream_, &err_msg);
+  conn_.unregister_active_stmt(this);
+  if (rc != 0) {
+    if (err_msg) {
+      fprintf(stderr, "[ltap_shim] plugin execute error: %s\n", err_msg);
+      if (conn_.plugin()->vtable.free_error)
+        conn_.plugin()->vtable.free_error(conn_.plugin()->engine, err_msg);
+    }
+    return SQLITE_ERROR;
+  }
+  stream_active_ = true;
+  if (stream_.get_schema(&stream_, &schema_) != 0) return SQLITE_ERROR;
+  schema_active_ = true;
+  text_scratch_.resize(static_cast<size_t>(schema_.n_children));
+  olap_executed_ = true;
+  return SQLITE_OK;
+}
+
+int LtapStmt::step() {
+  if (!is_olap_) {
+    conn_.txn_buf().begin_statement();
+    int rc = sqlite3_step(sqlite_stmt_);
+    // Saboteur #1: discard statement deltas on constraint/statement rollback errors
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+      conn_.txn_buf().rollback_current_statement();
+    }
+    return rc;
+  }
+
+  if (!olap_executed_) {
+    int rc = execute_olap();
+    if (rc != SQLITE_OK) return rc;
+    if (!is_olap_) return sqlite3_step(sqlite_stmt_);
+  }
+
+  while (true) {
+    if (batch_active_ && cur_row_in_batch_ + 1 < cur_batch_.length) {
+      ++cur_row_in_batch_;
+      return SQLITE_ROW;
+    }
+    if (batch_active_ && cur_batch_.release) {
+      cur_batch_.release(&cur_batch_);
+    }
+    batch_active_ = false;
+    cur_row_in_batch_ = -1;
+    std::memset(&cur_batch_, 0, sizeof(cur_batch_));
+    if (stream_.get_next(&stream_, &cur_batch_) != 0) return SQLITE_ERROR;
+    if (!cur_batch_.release) return SQLITE_DONE;
+    batch_active_ = true;
+    if (cur_batch_.length > 0) {
+      cur_row_in_batch_ = 0;
+      return SQLITE_ROW;
+    }
+  }
+}
+
+int LtapStmt::reset() {
+  if (!is_olap_) {
+    return sqlite_stmt_ ? sqlite3_reset(sqlite_stmt_) : SQLITE_OK;
+  }
+  release_arrow_state();
+  bind_types_changed_ = false;
+  return SQLITE_OK;
+}
+
+void LtapStmt::cancel() {
+  if (is_olap_ && compiled_plan_ && conn_.plugin() && conn_.plugin()->vtable.cancel) {
+    conn_.plugin()->vtable.cancel(conn_.plugin()->engine, compiled_plan_);
+  }
+}
+
+int LtapStmt::column_count() const {
+  if (!is_olap_) return sqlite_stmt_ ? sqlite3_column_count(sqlite_stmt_) : 0;
+  return schema_active_ ? static_cast<int>(schema_.n_children) : 0;
+}
+
+int LtapStmt::column_type(int col) const {
+  if (!is_olap_) return sqlite_stmt_ ? sqlite3_column_type(sqlite_stmt_, col) : SQLITE_NULL;
+  if (!batch_active_ || col < 0 || col >= cur_batch_.n_children) return SQLITE_NULL;
+  const ArrowArray* child = cur_batch_.children[col];
+  int64_t r = cur_row_in_batch_ + child->offset;
+  if (child->buffers[0]) {
+    const auto* bm = static_cast<const uint8_t*>(child->buffers[0]);
+    if (((bm[r >> 3] >> (r & 7)) & 1u) == 0) return SQLITE_NULL;
+  }
+  const char* fmt = schema_.children[col]->format;
+  if (!fmt) return SQLITE_NULL;
+  if (fmt[0] == 'l' || fmt[0] == 'i' || fmt[0] == 's' || fmt[0] == 'c' || fmt[0] == 'L')
+    return SQLITE_INTEGER;
+  if (fmt[0] == 'g' || fmt[0] == 'f' || fmt[0] == 'd') return SQLITE_FLOAT;
+  if (fmt[0] == 'u' || fmt[0] == 'U') return SQLITE_TEXT;
+  if (fmt[0] == 'z' || fmt[0] == 'Z') return SQLITE_BLOB;
+  return SQLITE_TEXT;
+}
+
+int64_t LtapStmt::column_int64(int col) const {
+  if (!is_olap_) return sqlite_stmt_ ? sqlite3_column_int64(sqlite_stmt_, col) : 0;
+  if (column_type(col) == SQLITE_NULL) return 0;
+  const ArrowArray* child = cur_batch_.children[col];
+  int64_t r = cur_row_in_batch_ + child->offset;
+  const char* fmt = schema_.children[col]->format;
+  if (fmt[0] == 'l') return static_cast<const int64_t*>(child->buffers[1])[r];
+  if (fmt[0] == 'i') return static_cast<const int32_t*>(child->buffers[1])[r];
+  if (fmt[0] == 'g') return static_cast<int64_t>(static_cast<const double*>(child->buffers[1])[r]);
+  return 0;
+}
+
+double LtapStmt::column_double(int col) const {
+  if (!is_olap_) return sqlite_stmt_ ? sqlite3_column_double(sqlite_stmt_, col) : 0.0;
+  if (column_type(col) == SQLITE_NULL) return 0.0;
+  const ArrowArray* child = cur_batch_.children[col];
+  int64_t r = cur_row_in_batch_ + child->offset;
+  const char* fmt = schema_.children[col]->format;
+  if (fmt[0] == 'g') {
+    double v = static_cast<const double*>(child->buffers[1])[r];
+    return std::isnan(v) ? 0.0 : v;
+  }
+  if (fmt[0] == 'f') return static_cast<const float*>(child->buffers[1])[r];
+  if (fmt[0] == 'l') return static_cast<double>(static_cast<const int64_t*>(child->buffers[1])[r]);
+  return 0.0;
+}
+
+const unsigned char* LtapStmt::column_text(int col) {
+  if (!is_olap_) return sqlite_stmt_ ? sqlite3_column_text(sqlite_stmt_, col) : nullptr;
+  if (column_type(col) == SQLITE_NULL) return nullptr;
+  const ArrowArray* child = cur_batch_.children[col];
+  int64_t r = cur_row_in_batch_ + child->offset;
+  const char* fmt = schema_.children[col]->format;
+  std::string& slot = text_scratch_[static_cast<size_t>(col)];
+  if (fmt[0] == 'u' || fmt[0] == 'z') {
+    const auto* offs = static_cast<const int32_t*>(child->buffers[1]);
+    const auto* data = static_cast<const char*>(child->buffers[2]);
+    slot.assign(data + offs[r], static_cast<size_t>(offs[r + 1] - offs[r]));
+  } else if (fmt[0] == 'U' || fmt[0] == 'Z') {
+    const auto* offs = static_cast<const int64_t*>(child->buffers[1]);
+    const auto* data = static_cast<const char*>(child->buffers[2]);
+    slot.assign(data + offs[r], static_cast<size_t>(offs[r + 1] - offs[r]));
+  } else if (fmt[0] == 'l' || fmt[0] == 'i') {
+    slot = std::to_string(column_int64(col));
+  } else {
+    slot = std::to_string(column_double(col));
+  }
+  // std::string::c_str() guarantees NUL-termination for Saboteur #9!
+  return reinterpret_cast<const unsigned char*>(slot.c_str());
+}
+
+int LtapStmt::column_bytes(int col) {
+  if (!is_olap_) return sqlite_stmt_ ? sqlite3_column_bytes(sqlite_stmt_, col) : 0;
+  if (!column_text(col)) return 0;
+  return static_cast<int>(text_scratch_[static_cast<size_t>(col)].size());
+}
+
+// ---------------------------------------------------------------------------
+// LtapConnection
+// ---------------------------------------------------------------------------
+LtapConnection::LtapConnection(const std::string& db_path,
+                               std::shared_ptr<LtapStore> store,
+                               RouterConfig router_cfg)
+    : db_path_(db_path), store_(std::move(store)), router_(router_cfg) {}
+
+LtapConnection::~LtapConnection() { close(); }
+
+int LtapConnection::on_wal_commit(void* ctx, sqlite3* /*db*/, const char* /*db_name*/,
+                                  int n_pages) {
+  auto* self = static_cast<LtapConnection*>(ctx);
+  if (!self) return SQLITE_OK;
+  // Saboteur #2: Publish staged deltas strictly post-WAL-append!
+  if (!self->txn_buf_.staged.empty()) {
+    CommittedBatch batch;
+    batch.wal_mx_frame = static_cast<uint64_t>(n_pages);
+    batch.deltas = std::move(self->txn_buf_.staged);
+    self->txn_buf_.clear();
+    uint64_t lsn = self->store_->enqueue_committed_batch(std::move(batch));
+    self->last_committed_lsn_.store(lsn, std::memory_order_release);
+  }
+  return SQLITE_OK;
+}
+
+void LtapConnection::on_rollback(void* ctx) {
+  auto* self = static_cast<LtapConnection*>(ctx);
+  if (self) self->txn_buf_.clear();
+}
+
+int LtapConnection::open() {
+  int rc = sqlite3_open(db_path_.c_str(), &db_);
+  if (rc != SQLITE_OK) return rc;
+
+  sqlite3_exec(db_, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nullptr, nullptr, nullptr);
+  // Saboteur #5: Disable auto-checkpoint so un-applied WAL frames are never truncated!
+  sqlite3_wal_autocheckpoint(db_, 0);
+  sqlite3_wal_hook(db_, &LtapConnection::on_wal_commit, this);
+  sqlite3_rollback_hook(db_, &LtapConnection::on_rollback, this);
+
+  // Record initial data_version to detect external multi-process writers (Saboteur #3)
+  sqlite3_stmt* st = nullptr;
+  if (sqlite3_prepare_v2(db_, "PRAGMA data_version;", -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_step(st) == SQLITE_ROW) last_data_version_ = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+  }
+  return SQLITE_OK;
+}
+
+void LtapConnection::close() {
+  plugin_.reset();
+  if (db_) {
+    sqlite3_close(db_);
+    db_ = nullptr;
+  }
+}
+
+bool LtapConnection::load_plugin(const std::string& dylib_path,
+                                 const std::string& config_json,
+                                 std::string& err) {
+  auto p = std::make_unique<LoadedPlugin>();
+  if (!p->load(dylib_path, config_json, err)) return false;
+  plugin_ = std::move(p);
+  return true;
+}
+
+int LtapConnection::exec(const std::string& sql, std::string* err_out) {
+  std::string u = upper_trim(sql);
+  // Saboteur #1: Intercept SAVEPOINT / RELEASE / ROLLBACK TO
+  if (u.rfind("SAVEPOINT ", 0) == 0) {
+    txn_buf_.push_savepoint(u.substr(10));
+  } else if (u.rfind("RELEASE ", 0) == 0) {
+    std::string sp = u.substr(8);
+    if (sp.rfind("SAVEPOINT ", 0) == 0) sp = sp.substr(10);
+    txn_buf_.release_savepoint(sp);
+  } else if (u.rfind("ROLLBACK TO ", 0) == 0) {
+    std::string sp = u.substr(12);
+    if (sp.rfind("SAVEPOINT ", 0) == 0) sp = sp.substr(10);
+    txn_buf_.rollback_to_savepoint(sp);
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  char* errmsg = nullptr;
+  int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &errmsg);
+  auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+  if (rc == SQLITE_OK) store_->record_oltp_latency_us(static_cast<uint64_t>(dt_us));
+
+  if (errmsg) {
+    if (err_out) *err_out = errmsg;
+    sqlite3_free(errmsg);
+  }
+
+  // Saboteur #3: VACUUM or ALTER/DROP TABLE invalidates stale rowid-keyed segments
+  if (rc == SQLITE_OK &&
+      (u.rfind("VACUUM", 0) == 0 || u.rfind("ALTER TABLE", 0) == 0 ||
+       u.rfind("DROP TABLE", 0) == 0)) {
+    store_->invalidate_all_tables();
+  }
+  return rc;
+}
+
+std::unique_ptr<LtapStmt> LtapConnection::prepare(const std::string& sql) {
+  auto st = std::make_unique<LtapStmt>(*this, sql);
+  st->prepare();
+  return st;
+}
+
+int LtapConnection::sync_existing_tables() {
+  sqlite3_stmt* st = nullptr;
+  const char* q = "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';";
+  if (sqlite3_prepare_v2(db_, q, -1, &st, nullptr) != SQLITE_OK) return SQLITE_ERROR;
+
+  struct TInfo { std::string name; std::string ddl; };
+  std::vector<TInfo> tables;
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    const char* n = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    const char* d = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
+    if (n) tables.push_back(TInfo{n, d ? d : ""});
+  }
+  sqlite3_finalize(st);
+
+  for (const auto& ti : tables) {
+    std::string ddl_u = upper_trim(ti.ddl);
+    TableSchema schema;
+    schema.name = ti.name;
+    for (char& c : schema.name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    schema.without_rowid = (ddl_u.find("WITHOUT ROWID") != std::string::npos);
+    schema.is_strict = (ddl_u.find("STRICT") != std::string::npos);
+
+    std::string pragma = "PRAGMA table_info(\"" + ti.name + "\");";
+    sqlite3_stmt* cst = nullptr;
+    if (sqlite3_prepare_v2(db_, pragma.c_str(), -1, &cst, nullptr) == SQLITE_OK) {
+      while (sqlite3_step(cst) == SQLITE_ROW) {
+        ColumnSchema cs;
+        cs.name = reinterpret_cast<const char*>(sqlite3_column_text(cst, 1));
+        for (char& c : cs.name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        cs.declared_type = infer_declared_type(
+            reinterpret_cast<const char*>(sqlite3_column_text(cst, 2)));
+        cs.is_strict = schema.is_strict;
+        schema.columns.push_back(std::move(cs));
+      }
+      sqlite3_finalize(cst);
+    }
+    store_->register_table(schema);
+    if (schema.without_rowid) continue;
+
+    // Zero-ETL initial snapshot load into Plane 1 L1 BitPacked segments
+    std::string sel = "SELECT rowid, * FROM \"" + ti.name + "\";";
+    sqlite3_stmt* rst = nullptr;
+    if (sqlite3_prepare_v2(db_, sel.c_str(), -1, &rst, nullptr) == SQLITE_OK) {
+      std::vector<int64_t> rowids;
+      std::vector<std::vector<RowValue>> rows;
+      int ncols = static_cast<int>(schema.columns.size());
+      while (sqlite3_step(rst) == SQLITE_ROW) {
+        rowids.push_back(sqlite3_column_int64(rst, 0));
+        std::vector<RowValue> row(static_cast<size_t>(ncols));
+        for (int c = 0; c < ncols; ++c) {
+          int t = sqlite3_column_type(rst, c + 1);
+          if (t == SQLITE_NULL) row[c] = RowValue::make_null();
+          else if (t == SQLITE_INTEGER) row[c] = RowValue::make_int(sqlite3_column_int64(rst, c + 1));
+          else if (t == SQLITE_FLOAT) row[c] = RowValue::make_double(sqlite3_column_double(rst, c + 1));
+          else if (t == SQLITE_TEXT) {
+            const char* p = reinterpret_cast<const char*>(sqlite3_column_text(rst, c + 1));
+            int len = sqlite3_column_bytes(rst, c + 1);
+            row[c] = RowValue::make_text(std::string(p ? p : "", static_cast<size_t>(len)));
+          } else {
+            const char* p = static_cast<const char*>(sqlite3_column_blob(rst, c + 1));
+            int len = sqlite3_column_bytes(rst, c + 1);
+            row[c] = RowValue::make_blob(std::string(p ? p : "", static_cast<size_t>(len)));
+          }
+        }
+        rows.push_back(std::move(row));
+      }
+      sqlite3_finalize(rst);
+      if (!rows.empty()) {
+        store_->ingest_initial_rows(schema.name, rowids, rows, 1);
+      }
+    }
+  }
+  return SQLITE_OK;
+}
+
+int LtapConnection::checkpoint_bounded() {
+  // Only checkpoint once Plane 1 has durably applied the latest committed LSN!
+  if (store_->applied_lsn() < last_committed_lsn()) return SQLITE_BUSY;
+  int log_frames = 0, ckpt_frames = 0;
+  int rc = sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE,
+                                     &log_frames, &ckpt_frames);
+  if (rc == SQLITE_OK) store_->mark_durable_lsn(store_->applied_lsn());
+  return rc;
+}
+
+void LtapConnection::interrupt() {
+  if (db_) sqlite3_interrupt(db_);
+  LtapStmt* s = active_stmt_.load(std::memory_order_acquire);
+  if (s) s->cancel();
+}
+
+bool LtapConnection::is_external_writer_detected() {
+  if (!db_) return false;
+  sqlite3_stmt* st = nullptr;
+  int64_t dv = last_data_version_;
+  if (sqlite3_prepare_v2(db_, "PRAGMA data_version;", -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_step(st) == SQLITE_ROW) dv = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+  }
+  return dv != last_data_version_;
+}
+
+bool LtapConnection::is_in_dirty_transaction() const {
+  if (!db_) return false;
+  return (sqlite3_get_autocommit(db_) == 0) || txn_buf_.has_uncommitted_writes;
+}
+
+}  // namespace ltap

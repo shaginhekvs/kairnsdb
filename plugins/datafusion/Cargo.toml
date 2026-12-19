@@ -1,0 +1,23 @@
+[package]
+name = "ltap_datafusion"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ltap_datafusion"
+crate-type = ["cdylib"]
+
+[dependencies]
+arrow = { version = "53", features = ["ffi"] }
+datafusion = { version = "43", default-features = false, features = ["parquet", "nested_expressions", "unicode_expressions"] }
+datafusion-substrait = "43"
+prost = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[profile.release-lite]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,393 @@
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ltap_allocator.hpp"
+#include "ltap_router.hpp"
+#include "ltap_shim.hpp"
+#include "ltap_storage.hpp"
+
+extern "C" int ltap_metal_benchmark_filter_agg(
+    const float* price, const float* disc, const float* qty, size_t n,
+    float qty_upper, float disc_lo, float disc_hi, int force_mode,
+    double* out_sum, uint64_t* out_cnt, double* out_ms, int* out_used_metal,
+    int* out_zero_copy);
+
+using namespace ltap;
+
+static int g_pass = 0;
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond    \
+                << std::endl;                                                \
+      std::exit(1);                                                          \
+    }                                                                        \
+    ++g_pass;                                                                \
+  } while (0)
+
+void test_memory_pool_and_bump_arena() {
+  // Test hard cap, 16 KB UMA page alignment, O(1) reset, and spill signal
+  MemoryPool pool(64 * 1024);  // 64 KB hard cap
+  void* p1 = pool.allocate_aligned(1024, kPageAlign);
+  CHECK(p1 != nullptr);
+  CHECK((reinterpret_cast<uintptr_t>(p1) % kPageAlign) == 0);
+  CHECK(pool.used_bytes() == kPageAlign);
+  CHECK(!pool.should_spill());
+
+  void* p2 = pool.allocate_aligned(48 * 1024, kPageAlign);
+  CHECK(p2 != nullptr);
+  CHECK(pool.should_spill());  // 64 KB >= 85% of 64 KB
+
+  // Exceeding hard limit must return nullptr and increment oom_rejections
+  void* p3 = pool.allocate_aligned(16 * 1024, kPageAlign);
+  CHECK(p3 == nullptr);
+  CHECK(pool.oom_rejections() == 1);
+
+  pool.deallocate_aligned(p1, 1024, kPageAlign);
+  pool.deallocate_aligned(p2, 48 * 1024, kPageAlign);
+  CHECK(pool.used_bytes() == 0);
+
+  // Tier 1 BumpArena O(1) reset
+  MemoryPool arena_pool(16 * 1024 * 1024);
+  BumpArena arena(arena_pool, 64 * 1024);
+  for (int i = 0; i < 1000; ++i) {
+    void* x = arena.allocate(128, 64);
+    CHECK(x != nullptr);
+    CHECK((reinterpret_cast<uintptr_t>(x) % 64) == 0);
+  }
+  CHECK(arena.slab_count() >= 2);
+  size_t slabs_before = arena.slab_count();
+  arena.reset();
+  CHECK(arena.total_allocated() == 0);
+  void* reused = arena.allocate(256, 64);
+  CHECK(reused != nullptr);
+  CHECK(arena.slab_count() == slabs_before);  // Reused warm slab!
+  arena.release_all();
+  CHECK(arena_pool.used_bytes() == 0);
+}
+
+void test_epoch_based_reclamation() {
+  EpochManager ebr;
+  std::atomic<int> freed{0};
+  {
+    EpochManager::ReadGuard g(ebr);  // Pins epoch 1
+    ebr.advance_epoch();             // Global -> 2
+    ebr.retire([&]() { freed.fetch_add(1); });
+    ebr.advance_epoch();             // Global -> 3
+    // Must NOT reclaim while reader holds epoch 1!
+    CHECK(ebr.try_reclaim() == 0);
+    CHECK(freed.load() == 0);
+  }
+  // Reader released; global epoch is 3, retired at 2 < 3 -> must reclaim!
+  CHECK(ebr.try_reclaim() == 1);
+  CHECK(freed.load() == 1);
+  CHECK(ebr.reclaimed_total() == 1);
+}
+
+void test_bitpacking_roundtrip() {
+  std::vector<int64_t> src(4096);
+  for (size_t i = 0; i < src.size(); ++i) src[i] = 1000000 + static_cast<int64_t>(i % 251);
+  int64_t base = 0;
+  uint8_t bw = 0;
+  size_t bytes = bitpack_encode_i64(src.data(), src.size(), base, bw, nullptr);
+  CHECK(bw == 8);  // 0..250 fits in 8 bits -> 8x compression over int64!
+  CHECK(bytes == 4096);
+  std::vector<uint8_t> packed(bytes);
+  bitpack_encode_i64(src.data(), src.size(), base, bw, packed.data());
+  std::vector<int64_t> decoded(src.size(), 0);
+  bitpack_decode_i64(packed.data(), src.size(), base, bw, decoded.data());
+  for (size_t i = 0; i < src.size(); ++i) CHECK(decoded[i] == src[i]);
+
+  // Constant column (bw == 0)
+  std::vector<int64_t> constant(100, 42);
+  size_t cbytes = bitpack_encode_i64(constant.data(), constant.size(), base, bw, nullptr);
+  CHECK(bw == 0 && cbytes == 0 && base == 42);
+  std::vector<int64_t> cdec(100, 0);
+  bitpack_decode_i64(nullptr, 100, base, bw, cdec.data());
+  for (auto v : cdec) CHECK(v == 42);
+}
+
+void test_three_tier_type_guard_and_router() {
+  auto store = std::make_shared<LtapStore>();
+  TableSchema ts;
+  ts.name = "orders";
+  ts.is_strict = false;
+  ts.columns = {{"id", ValueType::kInt64}, {"amt", ValueType::kDouble}, {"tag", ValueType::kText}};
+  store->register_table(ts);
+
+  // Ingest 2,000 homogeneous rows -> safe for OLAP
+  std::vector<int64_t> rids(2000);
+  std::vector<std::vector<RowValue>> rows(2000);
+  for (int i = 0; i < 2000; ++i) {
+    rids[i] = i + 1;
+    rows[i] = {RowValue::make_int(i), RowValue::make_double(i * 1.5), RowValue::make_text("OK")};
+  }
+  store->ingest_initial_rows("orders", rids, rows, 1);
+
+  QueryRouter router(RouterConfig{1000, true, false});
+  auto m = store->current_manifest();
+
+  // 1. Valid analytical query routes to OLAP
+  auto r1 = router.route("SELECT tag, SUM(amt) FROM orders GROUP BY tag", *m, false, false,
+                         LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r1.decision == RouteDecision::kRouteToOlap);
+
+  // 2. Non-SELECT routes to SQLite
+  auto r2 = router.route("INSERT INTO orders VALUES (1, 2.0, 'a')", *m, false, false,
+                         LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r2.decision == RouteDecision::kFallbackToSqlite && r2.reason == FallbackReason::kNotSelect);
+
+  // 3. Dirty open transaction routes to SQLite (Saboteur #7)
+  auto r3 = router.route("SELECT SUM(amt) FROM orders", *m, true, false, LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r3.decision == RouteDecision::kFallbackToSqlite &&
+        r3.reason == FallbackReason::kDirtyOpenTransaction);
+
+  // 4. External multi-process writer detected -> fail-closed (Saboteur #3)
+  auto r4 = router.route("SELECT SUM(amt) FROM orders", *m, false, true, LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r4.decision == RouteDecision::kFallbackToSqlite &&
+        r4.reason == FallbackReason::kExternalWriterDetected);
+
+  // 5. Unsupported SQLite construct (RECURSIVE, TOTAL()) -> fail-closed
+  auto r5 = router.route("WITH RECURSIVE cnt(x) AS (SELECT 1) SELECT SUM(x) FROM orders", *m,
+                         false, false, LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r5.decision == RouteDecision::kFallbackToSqlite &&
+        r5.reason == FallbackReason::kUnsupportedSqlConstruct);
+
+  // 6. Mid-flight mixed-type write (TEXT into INT column `id`) -> instant fail-closed!
+  CommittedBatch poison;
+  RowDelta d;
+  d.table_name = "orders";
+  d.op = DeltaOp::kInsert;
+  d.new_rowid = 99999;
+  d.new_values = {RowValue::make_text("CORRUPT_INT"), RowValue::make_double(1.0), RowValue::make_text("X")};
+  poison.deltas.push_back(d);
+  uint64_t lsn = store->enqueue_committed_batch(poison);
+  CHECK(store->wait_for_lsn(lsn, 2000));
+
+  auto m2 = store->current_manifest();
+  auto r6 = router.route("SELECT SUM(amt) FROM orders", *m2, false, false, LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r6.decision == RouteDecision::kFallbackToSqlite &&
+        r6.reason == FallbackReason::kMixedColumnTypeUnsafe);
+
+  // 7. NaN normalization to NULL (Saboteur #10)
+  RowValue nan_v = RowValue::make_double(NAN);
+  CHECK(nan_v.type == ValueType::kNull);
+  CHECK(RowValue::make_double(-0.0).f64 == 0.0);
+  CHECK(RowValue::make_blob("abc").storage_class_bit() == LTAP_TYPE_BLOB);
+
+  // 8. Exercise STRICT table, WITHOUT ROWID guard, INT+REAL < 2^53 promotion, and compaction + deletes
+  TableSchema strict_ts;
+  strict_ts.name = "metrics";
+  strict_ts.is_strict = true;
+  strict_ts.columns = {{"k", ValueType::kInt64, true}, {"v", ValueType::kDouble, true}, {"b", ValueType::kBlob, true}};
+  store->register_table(strict_ts);
+  std::vector<int64_t> mrids(1200);
+  std::vector<std::vector<RowValue>> mrows(1200);
+  for (int i = 0; i < 1200; ++i) {
+    mrids[i] = i + 1;
+    mrows[i] = {RowValue::make_int(i), (i % 2 == 0) ? RowValue::make_int(i) : RowValue::make_double(i + 0.5),
+                (i % 10 == 0) ? RowValue::make_null() : RowValue::make_blob("bb")};
+  }
+  store->ingest_initial_rows("metrics", mrids, mrows, 10);
+
+  // Apply UPDATE + DELETE deltas via MPSC applier, then compact L0 -> L1
+  CommittedBatch upd;
+  upd.deltas.push_back(RowDelta{"metrics", 1, 1, DeltaOp::kDelete, {}, 1});
+  upd.deltas.push_back(RowDelta{"metrics", 2, 2, DeltaOp::kUpdate,
+                                {RowValue::make_int(2), RowValue::make_double(99.5), RowValue::make_blob("cc")}, 1});
+  uint64_t ulsn = store->enqueue_committed_batch(upd);
+  CHECK(store->wait_for_lsn(ulsn, 2000));
+  store->compact_now("metrics");
+  CHECK(store->current_manifest()->tables.at("metrics")->total_live_rows == 1199);
+
+  // WITHOUT ROWID table must fail-closed
+  TableSchema wr_ts;
+  wr_ts.name = "kv_wr";
+  wr_ts.without_rowid = true;
+  wr_ts.columns = {{"k", ValueType::kInt64}};
+  store->register_table(wr_ts);
+  auto r_wr = router.route("SELECT COUNT(*) FROM kv_wr", *store->current_manifest(), false, false,
+                           LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r_wr.decision == RouteDecision::kFallbackToSqlite &&
+        r_wr.reason == FallbackReason::kWithoutRowidTable);
+
+  // Backend lacks capability & unknown table & below threshold
+  auto r_cap = router.route("SELECT COUNT(*) FROM metrics", *store->current_manifest(), false, false, 0);
+  CHECK(r_cap.reason == FallbackReason::kBackendLacksCapability);
+  auto r_unk = router.route("SELECT COUNT(*) FROM ghost_tbl", *store->current_manifest(), false, false,
+                            LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r_unk.reason == FallbackReason::kUnknownTable);
+  auto r_pt = router.route("SELECT k FROM metrics WHERE k = 1", *store->current_manifest(), false, false,
+                           LTAP_CAP_SUBSTRAIT_V1);
+  CHECK(r_pt.reason == FallbackReason::kBelowRowThreshold);
+
+  // Exercise fallback_reason_str & OLTP backpressure telemetry
+  for (int r = 0; r <= static_cast<int>(FallbackReason::kBackendLacksCapability); ++r) {
+    CHECK(std::strlen(fallback_reason_str(static_cast<FallbackReason>(r))) > 0);
+  }
+  store->record_oltp_latency_us(100);
+  store->record_oltp_latency_us(100);
+  CHECK(store->is_oltp_under_pressure());
+  store->mark_durable_lsn(ulsn);
+  CHECK(store->durable_lsn() == ulsn);
+}
+
+void test_savepoint_and_rollback_stack() {
+  TxnDeltaBuffer buf;
+  buf.begin_statement();
+  RowDelta d1{"t", 0, 1, DeltaOp::kInsert, {RowValue::make_int(10)}, 0};
+  buf.push_delta(d1);
+  buf.push_savepoint("S1");
+  buf.begin_statement();
+  RowDelta d2{"t", 0, 2, DeltaOp::kInsert, {RowValue::make_int(20)}, 0};
+  buf.push_delta(d2);
+  CHECK(buf.staged.size() == 2);
+
+  // ROLLBACK TO S1 must discard d2 (Saboteur #1!)
+  buf.rollback_to_savepoint("S1");
+  CHECK(buf.staged.size() == 1);
+  CHECK(buf.staged[0].new_rowid == 1);
+
+  // Statement-level rollback (e.g., ON CONFLICT ABORT) discards only failed stmt
+  buf.begin_statement();
+  RowDelta d3{"t", 0, 3, DeltaOp::kInsert, {RowValue::make_int(30)}, 0};
+  buf.push_delta(d3);
+  buf.rollback_current_statement();
+  CHECK(buf.staged.size() == 1);
+  buf.release_savepoint("S1");
+  CHECK(buf.savepoints.empty());
+}
+
+void test_end_to_end_plugin_swap(const std::string& plugin_path, const std::string& label) {
+  std::string db_path = "/tmp/test_ltap_" + label + ".db";
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 500;
+  LtapConnection conn(db_path, store, cfg);
+  CHECK(conn.open() == SQLITE_OK);
+
+  std::string err;
+  CHECK(conn.load_plugin(plugin_path, "{}", err));
+  std::cout << "[plugin] Loaded " << conn.plugin()->caps.engine_name << " from " << plugin_path << "\n";
+
+  CHECK(conn.exec("CREATE TABLE sales (id INTEGER, grp TEXT, amt REAL);") == SQLITE_OK);
+  CHECK(conn.exec("BEGIN;") == SQLITE_OK);
+  for (int i = 0; i < 2000; ++i) {
+    std::string grp = (i % 4 == 0) ? "A" : ((i % 4 == 1) ? "B" : ((i % 4 == 2) ? "C" : "D"));
+    std::string sql = "INSERT INTO sales VALUES (" + std::to_string(i) + ", '" + grp + "', " +
+                      std::to_string(i * 0.5) + ");";
+    CHECK(conn.exec(sql) == SQLITE_OK);
+  }
+  CHECK(conn.exec("COMMIT;") == SQLITE_OK);
+  CHECK(conn.sync_existing_tables() == SQLITE_OK);
+
+  // Differential check: run identical GROUP BY query via OLAP plugin vs Stock SQLite!
+  std::string q = "SELECT grp, COUNT(*) AS cnt, SUM(amt) AS total FROM sales GROUP BY grp ORDER BY grp";
+  auto st = conn.prepare(q);
+  CHECK(st->routed_to_olap());
+
+  std::vector<std::tuple<std::string, int64_t, double>> olap_rows;
+  while (st->step() == SQLITE_ROW) {
+    const unsigned char* g = st->column_text(0);
+    int gbytes = st->column_bytes(0);
+    CHECK(g != nullptr && gbytes == 1 && g[1] == '\0');  // Saboteur #9: NUL-terminated!
+    olap_rows.emplace_back(reinterpret_cast<const char*>(g), st->column_int64(1), st->column_double(2));
+  }
+  CHECK(olap_rows.size() == 4);
+
+  // Stock SQLite ground truth
+  sqlite3_stmt* gt = nullptr;
+  CHECK(sqlite3_prepare_v2(conn.raw_db(), q.c_str(), -1, &gt, nullptr) == SQLITE_OK);
+  size_t idx = 0;
+  while (sqlite3_step(gt) == SQLITE_ROW) {
+    std::string g(reinterpret_cast<const char*>(sqlite3_column_text(gt, 0)));
+    int64_t c = sqlite3_column_int64(gt, 1);
+    double s = sqlite3_column_double(gt, 2);
+    CHECK(std::get<0>(olap_rows[idx]) == g);
+    CHECK(std::get<1>(olap_rows[idx]) == c);
+    CHECK(std::fabs(std::get<2>(olap_rows[idx]) - s) < 1e-6);
+    ++idx;
+  }
+  sqlite3_finalize(gt);
+  CHECK(idx == 4);
+
+  // Saboteur #8: reset + bind type drift must fall back to SQLite cleanly
+  CHECK(st->reset() == SQLITE_OK);
+  CHECK(st->bind_int64(1, 1) == SQLITE_OK);
+  CHECK(st->bind_text(1, "drift") == SQLITE_OK);
+  CHECK(st->step() == SQLITE_ROW);
+  CHECK(!st->routed_to_olap() && st->fallback_reason() == FallbackReason::kBindTypeDrift);
+  st.reset();  // Finalize open SQLite reader before VACUUM
+
+  // Saboteur #3: VACUUM invalidates stale segments
+  CHECK(conn.exec("VACUUM;") == SQLITE_OK);
+  CHECK(store->current_manifest()->tables.empty());
+  CHECK(conn.checkpoint_bounded() == SQLITE_OK);
+
+  conn.close();
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+}
+
+void test_metal_uma_zero_copy_vs_neon_simd() {
+  MemoryPool pool(512 * 1024 * 1024);
+  const size_t n = 4'000'000;
+  auto* price = static_cast<float*>(pool.allocate_aligned(n * sizeof(float), kPageAlign));
+  auto* disc = static_cast<float*>(pool.allocate_aligned(n * sizeof(float), kPageAlign));
+  auto* qty = static_cast<float*>(pool.allocate_aligned(n * sizeof(float), kPageAlign));
+  for (size_t i = 0; i < n; ++i) {
+    price[i] = 10.0f + static_cast<float>(i % 100);
+    disc[i] = 0.01f * static_cast<float>(i % 10);
+    qty[i] = static_cast<float>(i % 50);
+  }
+  double sum_simd = 0.0, sum_metal = 0.0, ms_simd = 0.0, ms_metal = 0.0;
+  uint64_t cnt_simd = 0, cnt_metal = 0;
+  int used_m0 = 0, used_m1 = 0, zc0 = 0, zc1 = 0;
+
+  ltap_metal_benchmark_filter_agg(price, disc, qty, n, 24.0f, 0.05f, 0.07f, 0,
+                                  &sum_simd, &cnt_simd, &ms_simd, &used_m0, &zc0);
+  ltap_metal_benchmark_filter_agg(price, disc, qty, n, 24.0f, 0.05f, 0.07f, 1,
+                                  &sum_metal, &cnt_metal, &ms_metal, &used_m1, &zc1);
+  CHECK(used_m0 == 0 && used_m1 == 1 && zc1 == 1);  // Verified 16 KB UMA Zero-Copy Metal!
+  CHECK(cnt_simd == cnt_metal);
+  CHECK(std::fabs(sum_simd - sum_metal) / std::max(1.0, sum_simd) < 1e-3);
+  std::cout << "[metal] N=4M: NEON=" << ms_simd << "ms | Metal-ZeroCopy=" << ms_metal
+            << "ms | zero_copy=" << zc1 << " | cnt=" << cnt_metal << "\n";
+
+  pool.deallocate_aligned(price, n * sizeof(float), kPageAlign);
+  pool.deallocate_aligned(disc, n * sizeof(float), kPageAlign);
+  pool.deallocate_aligned(qty, n * sizeof(float), kPageAlign);
+  CHECK(pool.used_bytes() == 0);
+}
+
+int main(int argc, char** argv) {
+  std::string build_dir = (argc > 1) ? argv[1] : ".";
+  test_memory_pool_and_bump_arena();
+  test_epoch_based_reclamation();
+  test_bitpacking_roundtrip();
+  test_three_tier_type_guard_and_router();
+  test_savepoint_and_rollback_stack();
+  test_end_to_end_plugin_swap(build_dir + "/libltap_duckdb.dylib", "duckdb");
+
+  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/plugins/datafusion/target/release/libltap_datafusion.dylib";
+  if (std::filesystem::exists(df_plugin)) {
+    test_end_to_end_plugin_swap(df_plugin, "datafusion");
+  }
+  test_metal_uma_zero_copy_vs_neon_simd();
+  std::cout << "ALL TESTS PASSED (" << g_pass << " assertions)\n";
+  return 0;
+}

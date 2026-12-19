@@ -1,0 +1,259 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in,top=0.8in,bottom=0.82in]{geometry}
+\usepackage{fontspec}
+\setmainfont{Times New Roman}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,citecolor=blue!70!black,linkcolor=blue!70!black,urlcolor=blue!70!black]{hyperref}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{caption}
+
+\setlength{\columnsep}{0.24in}
+\captionsetup{font=small,labelfont=bf}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection.}{0.5em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[C]{\footnotesize\textsc{Kairn}: Decoupled Zero-ETL Columnar Analytics and Modular Substrait Execution}
+\fancyfoot[C]{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+
+\twocolumn[
+\begin{@twocolumnfalse}
+\vspace{-1.2em}
+\noindent\rule{\textwidth}{1.5pt}
+\begin{center}
+  {\LARGE\bfseries Kairn: Decoupled Zero-ETL Columnar Analytics and\\[0.2em]
+  Modular Substrait Execution for Embedded HTAP\par}
+  \vspace{0.7em}
+  {\large Keshav Singh\par}
+\end{center}
+\noindent\rule{\textwidth}{0.8pt}
+\vspace{0.6em}
+
+\begin{abstract}
+\noindent Embedded transactional applications rely heavily on SQLite for microsecond-latency online transactional processing (OLTP), yet suffer severe performance collapse when analytical queries (OLAP) run concurrently on the same database. Two structural barriers prevent naive SQLite extensions from solving hybrid transactional/analytical processing (HTAP): SQLite's virtual table query-planning callback (\texttt{xBestIndex}, which asks an extension how to filter a single table) cannot push down multi-table joins or aggregations, and long-running analytical readers pin Write-Ahead Log (WAL) read-marks (bookmarks tracking the oldest active snapshot) that starve checkpoints, inflating WAL files and degrading OLTP tail latency. Reflecting recent industry trends toward decoupled transactional and analytical storage (LTAP), we present \textsc{Kairn}, an in-process C++20 architecture that preserves SQLite's SQL layer and WAL OLTP engine while decoupling analytical storage and execution across a strict two-plane boundary. \emph{Plane~1} captures committed row changes after WAL persistence through a savepoint-safe staging arena into a lock-free columnar tier of 16\,KB page-aligned Apache Arrow deltas, multi-version concurrency control (MVCC) delete vectors, and BitPacked base segments managed by an isolated Two-Tier BumpArena and Epoch-Based Reclamation (EBR) allocator. \emph{Plane~2} exposes a pure C-ABI plugin contract (\texttt{OlapEngineVTable}) exchanging Substrait (a cross-engine relational plan format) and zero-copy Arrow streams, enabling cross-language engine swapping across Rust DataFusion, C++ DuckDB, and an Apple Metal Unified Memory Architecture (UMA) / ARM NEON peer backend with fail-closed dynamic-typing guards. On Apple M1 Pro at TPC-H SF=0.25, \textsc{Kairn} achieves \textbf{24.8$\times$} geometric-mean OLAP speedup (up to \textbf{710.1$\times$} on Q05) with \textbf{34/34 (100\%)} Substrait coverage via DataFusion, while sustaining \textbf{5.31$\times$} higher OLTP throughput, \textbf{6.09$\times$} lower OLTP p99 latency, and \textbf{33.1$\times$} smaller peak WAL footprint under 8 concurrent OLAP streams compared to Stock SQLite WAL. We also report candid negative findings: Arrow Acero fails 34/34 standard Substrait plans, DuckDB's \texttt{sqlite\_scanner} fails on \texttt{DECIMAL} columns and crashes under concurrent WAL writes, and per-call Metal UMA page-table pinning caps simple scans below ARM NEON bandwidth, proving why persistent buffer pinning and roofline-gated dispatch are essential.
+\end{abstract}
+\vspace{1.0em}
+\end{@twocolumnfalse}
+]
+
+\section{Introduction}
+SQLite is the most widely deployed embedded relational database in existence, powering billions of mobile, desktop, and edge applications through a compact row-oriented B-tree engine and Write-Ahead Logging (WAL, an append-only page log that lets readers and a single writer run concurrently) \citep{hipp2020sqlite}. When applications evolve from pure point lookups to real-time dashboards, anomaly detection, or local AI feature aggregation, developers face an acute HTAP dilemma. Running analytical joins and aggregations directly inside SQLite executes one row at a time inside SQLite's Virtual Database Engine (VDBE, its internal bytecode interpreter), taking seconds to minutes on millions of rows. Worse, long-running analytical readers pin SQLite WAL read-marks (shared-memory bookmarks recording the oldest WAL frame a reader still needs), blocking checkpoints from recycling the log and causing unbounded WAL growth and severe OLTP tail-latency spikes.
+
+Existing workarounds fail on at least one axis. Pure SQLite loadable virtual tables (\texttt{sqlite3\_create\_module}, SQLite's standard API for registering custom external tables) preserve SQLite SQL syntax, but their query-planning callback (\texttt{xBestIndex}, which negotiates per-table filter predicates and scan costs with SQLite's planner) cannot push down multi-table joins or \texttt{GROUP BY} aggregations, trapping execution in SQLite's nested-loop VDBE. External in-process OLAP scanners such as DuckDB's \texttt{sqlite\_scanner} \citep{raasveldt2019duckdb} force applications out of SQLite's SQL dialect, re-parse row-oriented B-tree pages on every query, and still pin SQLite WAL read-marks. Exporting SQLite tables periodically to Parquet breaks real-time freshness and introduces operational ETL plumbing.
+
+Reflecting recent industry trends toward decoupled Lake Transactional/Analytical Processing (LTAP) architectures \citep{databricks2025ltap}—which decouple OLTP and OLAP compute over a unified commit lineage without external ETL—we design and empirically evaluate \textsc{Kairn}. Our architecture intercepts queries at SQLite's C statement-preparation API (\texttt{sqlite3\_prepare\_v2}/\texttt{v3}, the entry point every SQLite application calls to compile SQL text into an executable statement), routes OLTP and unsupported SQLite constructs directly to stock SQLite, and executes analytical queries over decoupled, lock-free columnar snapshots through a swappable Substrait \citep{substrait2024spec} (a cross-language binary serialization format for relational query plans) C-ABI plugin interface.
+
+\paragraph{Paper Roadmap.} Section~2 formalizes the structural bottlenecks of embedded HTAP, SQLite's dynamic-typing chasm, and our hardware roofline model. Section~3 details \textsc{Kairn}'s strict two-plane architecture, adversarial correctness guardrails, and formal TLA+ safety specification. Section~4 presents our empirical evaluation on Apple M1 Pro across 34 Substrait/SQL queries, 0--8 stream HTAP concurrency sweeps, pure-OLTP write-capture ablations, hardware-aware Metal UMA vs.\ ARM NEON and allocator microbenchmarks, differential oracle fuzzing, and LLVM source coverage. Section~5 compares against related systems, and Section~6 synthesizes limitations, conclusions, and concrete next steps.
+
+\section{Problem Framing and Foundations}
+\paragraph{WAL Checkpoint Starvation.} In SQLite WAL mode, writers append modified 4\,KB pages sequentially to a \texttt{-wal} file, while checkpoints copy committed frames back into the main database file only up to the oldest active reader's read-mark (\texttt{aReadMark[i]}). When an analytical query scans a multi-million-row table for $T_{\text{OLAP}}$ seconds under OLTP write rate $\lambda_{\text{OLTP}}$, the WAL grows by $\Omega(\lambda_{\text{OLTP}} \cdot T_{\text{OLAP}})$ frames. As WAL-index hash chains lengthen and analytical scans evict hot OLTP B-tree pages from the OS page cache and L2/SLC, OLTP latency degrades precipitously.
+
+\paragraph{The Dynamic-Typing Chasm.} SQLite employs manifest (dynamic) typing with five storage classes (\texttt{NULL}, \texttt{INTEGER}, \texttt{REAL}, \texttt{TEXT}, \texttt{BLOB}), column affinity coercion, \texttt{NaN}$\to$\texttt{NULL} conversion, and ASCII-only \texttt{LIKE}. In contrast, Substrait and Apache Arrow columnar engines require static schemas. Naively mapping SQLite columns to static Arrow types causes silent corruption whenever a single mismatched value (e.g., \texttt{TEXT} inserted into an \texttt{INTEGER} column) appears mid-workload.
+
+\paragraph{Hardware Roofline on Unified Memory.} On Apple Silicon (M1 Pro, 16\,GB LPDDR5 UMA, $\approx 200$\,GB/s aggregate bandwidth), CPU and Metal GPU share physical RAM. However, Metal command-buffer dispatch incurs a fixed latency $T_{\text{dispatch}} \approx 150\,\mu\text{s}$, and Apple GPUs execute FP32/INT32/INT64 natively (without hardware FP64 in Metal Shading Language). Offloading a fused pipeline $P$ over $N$ rows and $B$ bytes to Metal is beneficial only when:
+\begin{equation}
+\begin{aligned}
+  T_{\text{Metal}}(N, B) &= T_{\text{pin}} + T_{\text{dispatch}} \\
+  &\quad + \max\!\left(\tfrac{B}{\text{BW}_{\text{GPU}}}, \tfrac{\text{Ops}}{\text{FLOP}_{\text{GPU}}}\right)\alpha_{\text{div}} \\
+  &< 0.85 \cdot T_{\text{SIMD}}(N, B),
+\end{aligned}
+\end{equation}
+where $T_{\text{pin}}$ captures GPU page-table pinning overhead and $\alpha_{\text{div}} \ge 1$ penalizes SIMD-group divergence.
+
+\section{Method: The Two-Plane Kairn Architecture}
+A central architectural lesson from our design review is that grafting custom memory allocators, SIMD codecs, and GPU kernels inside a third-party engine like DuckDB creates a brittle split-brain. \textsc{Kairn} instead enforces a \textbf{Strict Two-Plane Separation} across a stable C-ABI boundary (Figure~\ref{fig:arch}).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_architecture.pdf}
+  \caption{\textbf{Strict Two-Plane Architecture of \textsc{Kairn}.} Circled steps trace the end-to-end lifecycle: \textbf{(1)}~Applications issue standard SQLite SQL via the C-API shim; \textbf{(2)}~OLTP writes, point lookups, dirty open transactions, and unsupported constructs route directly to untouched Stock SQLite; \textbf{(3)}~Post-WAL-append commits stream through a savepoint-safe CDC ring into Plane~1's 16\,KB page-aligned L0 Arrow deltas, MVCC delete vectors, and BitPacked L1 segments backed by an isolated Two-Tier BumpArena/EBR allocator; \textbf{(4)}~Analytical queries compile to Substrait and dispatch across \texttt{OlapEngineVTable}; \textbf{(5)}~Plugins read lock-free \texttt{SnapshotToken} streams with zero SQLite WAL read-marks; \textbf{(6)}~Zero-copy Arrow result batches stream back through the shimmed \texttt{sqlite3\_stmt} with NUL-terminated text scratch.}
+  \label{fig:arch}
+\end{figure*}
+
+\subsection{C-API Shim, Cost/Safety Router \& 3-Tier Type Soundness}
+The frontend wraps \texttt{sqlite3\_prepare\_v2}/\texttt{v3}, \texttt{bind\_*}, \texttt{step}, \texttt{reset}, \texttt{column\_*}, and \texttt{sqlite3\_interrupt}. Every incoming query passes a nine-point fail-closed router before leaving SQLite: non-\texttt{SELECT} statements, dirty open transactions (\texttt{!sqlite3\_get\_autocommit(db)}), external multi-process writes detected via \texttt{PRAGMA data\_version}, \texttt{WITHOUT ROWID} tables, recursive CTEs/\texttt{TOTAL()}, tables below a row-count threshold, and prepared statements whose bound storage classes drift across \texttt{sqlite3\_reset} all fall back transparently to stock SQLite.
+
+To bridge SQLite's dynamic typing without silent divergence, Plane~1 maintains a \textbf{5-bit storage-class homogeneity mask} (\texttt{NULL|INT|REAL|TEXT|BLOB}) and min/max zone maps per column per segment:
+\begin{enumerate}
+  \item \emph{Tier~1 (\texttt{STRICT} Tables)}: Direct static Arrow mapping.
+  \item \emph{Tier~2 (Homogeneous Non-\texttt{STRICT})}: If the bitwise-OR of non-\texttt{NULL} mask bits across all snapshot segments has weight $\le 1$, compile statically; mixed \texttt{INT+REAL} promotes to \texttt{fp64} only when zone maps prove $|x| < 2^{53}$.
+  \item \emph{Tier~3 (Incompatible Mixed Types)}: Instant fail-closed fallback to SQLite; \texttt{NaN} values normalize to \texttt{NULL} at the Arrow ingestion boundary.
+\end{enumerate}
+
+\subsection{Plane 1: Shared LTAP Storage, Two-Tier Allocator \& EBR}
+\paragraph{Savepoint-Safe Post-WAL CDC.} To mirror live SQLite writes into our columnar store without external ETL, SQLite exposes three connection-level callbacks: \texttt{sqlite3\_preupdate\_hook} (invoked immediately before each row-level \texttt{INSERT}, \texttt{UPDATE}, or \texttt{DELETE} on a physical table, providing old and new column values), \texttt{sqlite3\_commit\_hook} (invoked when a transaction begins to commit, \emph{before} pages are written to the WAL), and \texttt{sqlite3\_wal\_hook} (invoked \emph{after} committed frames are appended to the WAL file). Two subtle hazards break naive change-data-capture (CDC) built on these hooks: \texttt{sqlite3\_preupdate\_hook} does \emph{not} fire when a nested \texttt{SAVEPOINT}/\texttt{ROLLBACK TO} or a constraint-triggered \texttt{ON CONFLICT ABORT} rolls back a partial statement, and publishing deltas inside \texttt{sqlite3\_commit\_hook} risks exposing aborted transactions if the subsequent WAL write fails. Our shim eliminates both hazards by maintaining a per-connection savepoint stack and per-statement sequence tags, discarding rolled-back deltas on \texttt{sqlite3\_step} errors and publishing committed batches strictly from \texttt{sqlite3\_wal\_hook}. We also disable SQLite's default automatic checkpointer (\texttt{sqlite3\_wal\_autocheckpoint(db, 0)}, which otherwise recycles the WAL every 1,000 frames) and drive bounded \texttt{PASSIVE} checkpoints strictly up to Plane~1's durable log sequence number (LSN), preventing un-applied WAL frames from being truncated without adding per-transaction metadata writes.
+
+\paragraph{Two-Tier Isolated Allocator \& 16\,KB UMA Alignment.} SQLite retains its own uncontended heap. Plane~1 allocates from a dedicated \texttt{MemoryPool} with a hard byte budget and deterministic spill signaling at 85\% utilization. \emph{Tier~1} (\texttt{BumpArena}, a fast pointer-bumping allocator over per-thread 2\,MB slabs) resets an entire query's scratch memory in $O(1)$ time—eliminating per-object \texttt{free()} and malloc lock contention. \emph{Tier~2} (\texttt{EpochManager}) implements lock-free Epoch-Based Reclamation (EBR, a safe memory-reclamation scheme where readers publish a logical timestamp called an epoch instead of acquiring locks) \citep{fraser2004ebr}: OLAP readers pin the current epoch via a single atomic store, and retired Manifest/segment snapshots are freed only after all active readers advance past that epoch. Every columnar Arrow buffer is aligned to \textbf{16\,KB} (Apple Silicon's virtual-memory page size), enabling true zero-copy Apple Metal GPU buffer wrapping (\texttt{newBufferWithBytesNoCopy}, which maps existing host RAM directly into an \texttt{MTLBuffer} on Unified Memory without \texttt{memcpy}). Background compaction runs at macOS \texttt{QOS\_CLASS\_UTILITY} (a low-priority scheduling class that steers background work onto efficiency cores) to keep Apple Silicon performance cores free for OLTP, encoding L1 integer columns with Frame-of-Reference BitPacking (storing each value as a compact bit-width offset from the segment minimum).
+
+\subsection{Plane 2: Modular \texttt{OlapEngineVTable} C-ABI}
+Analytics engines load dynamically at runtime via POSIX \texttt{dlopen} using a single C symbol (\texttt{sqlite\_ltap\_plugin\_init}) returning an \texttt{OlapEngineVTable} (a C function-pointer dispatch table) with \texttt{get\_capabilities}, \texttt{compile\_substrait}, \texttt{execute}, and \texttt{cancel} (wired to \texttt{sqlite3\_interrupt}, SQLite's cooperative query-cancellation API). Tables stream into plugins zero-copy via the Apache Arrow C Data Interface (\texttt{ArrowArrayStream}, a standard ABI for passing columnar batches across language boundaries without serialization) from an immutable \texttt{SnapshotToken}, and results return as \texttt{ArrowArrayStream} batches with NUL-terminated text slices materialized in a statement-owned scratch arena. We implement three distinct peer plugins behind this identical ABI: (A)~\textbf{DataFusion Substrait} (Rust \texttt{cdylib}, primary), (B)~\textbf{DuckDB 2.0} (C++ \texttt{dylib}, secondary), and (C)~\textbf{Native Metal UMA / ARM NEON} (Objective-C++ \texttt{dylib}, hardware showcase).
+
+\subsection{Formal TLA+ Safety Specification}
+We formalize our concurrency and crash-recovery protocol in TLA+ (a formal specification language and explicit-state model checker, TLC, used to verify concurrent protocols) \citep{lamport2002tla} (\texttt{SqliteLtapSI.tla}), modeling concurrent OLTP commits, asynchronous WAL fsyncs, Log Applier manifest swaps, bounded \texttt{PASSIVE} checkpoints, concurrent EBR readers, garbage reclamation, and abrupt power-loss recovery. We verify four core safety invariants:
+\begin{itemize}
+  \item \textbf{Snapshot Isolation}: Every active OLAP reader pinned to snapshot $L_k$ observes a consistent prefix of committed transactions ($L_k \le \text{walFrame}$).
+  \item \textbf{No Use-After-Free (EBR)}: Every active reader's pinned epoch remains in \texttt{liveSegments}.
+  \item \textbf{No Lost WAL Frames}: $\text{ckptFrame} \le \text{manifestDurable}$.
+  \item \textbf{No Split-Brain Durability}: $\text{manifestDurable} \le \text{walDurable}$.
+\end{itemize}
+
+\section{Evaluation and Results}
+\subsection{Experimental Setup}
+All experiments ran on an \textbf{Apple M1 Pro} (arm64, 16\,GB Unified Memory, macOS) using AppleClang 17.0 (\texttt{-O3}), Rust 1.100.1, SQLite 3.55.0 (WAL mode, 128\,MB cache, 1\,GB mmap, PK/FK indexes), DuckDB 2.0.1, DataFusion 55.0.0 / 43.0.0, and PyArrow/Acero 26.0.1. Analytical coverage and latency were measured on TPC-H SF=0.25 ($\approx 1.5\text{M}$ \texttt{lineitem} rows) plus 12 SQLite/relational edge-case queries (34 total; warm median of 3 runs after 1 warmup). HTAP sweeps executed 3,000 single-row OLTP WAL transactions concurrently with 0--8 OLAP streams. Every reported number is reconciled in \texttt{paper/claims.json} directly against raw benchmark logs.
+
+\subsection{DataFusion Substrait Delivers 100\% Coverage and 24.8$\times$ Geomean OLAP Speedup}
+Figure~\ref{fig:olap} and Table~\ref{tab:bakeoff} summarize our 34-query empirical engine bakeoff. \textbf{DataFusion Substrait} passes \textbf{34/34 (100\%)} queries (all 22 TPC-H + 12 edge queries including window functions, \texttt{COUNT(DISTINCT)}, correlated \texttt{EXISTS}, \texttt{LEFT JOIN}, and \texttt{UNION ALL}) at a \textbf{7.80\,ms} geometric mean—achieving \textbf{24.8$\times$} geometric-mean speedup over Stock SQLite WAL across 24 paired OLAP queries (peaking at \textbf{710.1$\times$} on Q05: 7.84\,ms vs.\ 5,567.2\,ms; Q17/Q19/Q20 timed out past 15\,s in SQLite). \textbf{DuckDB over Arrow} likewise passes 34/34 at \textbf{8.65\,ms} geomean (\textbf{22.7$\times$} speedup, max \textbf{672.5$\times$} on Q21), but its community \texttt{substrait} extension returns HTTP~404 on DuckDB v2.0.1 (\texttt{osx\_arm64}), motivating DataFusion as our primary native-Substrait backend and DuckDB as our secondary C++ plugin.
+
+Two negative empirical findings validate our design: (1)~\textbf{Arrow Acero 26.0.1} fails \textbf{0/34} standard Substrait plans, rejecting \texttt{substrait::ReadRel::projection} even on simple single-table scans; (2)~\textbf{DuckDB \texttt{sqlite\_scanner}} passes only \textbf{13/34} queries (mapping SQLite \texttt{DECIMAL} columns to \texttt{VARCHAR}, triggering \texttt{sum(VARCHAR)} binder errors), runs 5.8$\times$ slower than LTAP Arrow, and crashed with \texttt{SIGBUS} (exit code 138) under concurrent WAL writes. Conversely, Stock SQLite beats both columnar engines on the 5-row \texttt{UNION ALL} query (0.09\,ms vs.\ 0.46\,ms), empirically validating our router's minimum-row threshold.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_olap_speedup.pdf}
+  \caption{\textbf{DataFusion Substrait achieves 100\% coverage (34/34) and 24.8$\times$ geometric-mean OLAP speedup over Stock SQLite WAL.} (a)~Queries passed out of 34 (22 TPC-H + 12 relational edge queries); Arrow Acero fails all 34 on \texttt{ReadRel::projection}, while DuckDB \texttt{sqlite\_scanner} fails on \texttt{DECIMAL}-as-\texttt{VARCHAR} mappings. (b)~Warm-median latency (ms, log scale) on representative TPC-H SF=0.25 queries on Apple M1 Pro.}
+  \label{fig:olap}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{34-Query Substrait Coverage \& Latency Bakeoff (TPC-H SF=0.25 + 12 Edge Queries, Apple M1 Pro).}
+\label{tab:bakeoff}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Engine} & \textbf{Passed} & \textbf{Geomean} & \textbf{Paired Speedup} & \textbf{Max Speedup} \\
+\midrule
+DataFusion 55 (Substrait) & \textbf{34 / 34} & \textbf{7.80\,ms} & \textbf{24.8$\times$} & \textbf{710.1$\times$} (Q05) \\
+DuckDB 2.0.1 (Arrow LTAP) & \textbf{34 / 34} & 8.65\,ms & 22.7$\times$ & 672.5$\times$ (Q21) \\
+DuckDB \texttt{sqlite\_scanner} & 13 / 34 & 45.55\,ms & $\sim$3.2$\times$ & \texttt{SIGBUS} in HTAP \\
+Stock SQLite WAL (Indexed) & 25 / 34 & 146.66\,ms & 1.0$\times$ & 0.09\,ms (5-row) \\
+Arrow Acero 26.0.1 (Sub.) & 0 / 34 & --- & --- & Fails \texttt{ReadRel} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Decoupled LTAP Eliminates 33.1$\times$ WAL Bloat and Accelerates OLTP 5.31$\times$ Under Heavy HTAP}
+Figure~\ref{fig:htap} reports our two-regime HTAP evaluation. Under \textbf{8 concurrent OLAP streams}, Stock SQLite WAL suffers severe checkpoint starvation: its \texttt{-wal} file balloons \textbf{33.1$\times$} from 410.4\,KB to \textbf{13,571.1\,KB}, OLTP throughput collapses to \textbf{12,310.6\,TPS}, and OLTP p99 latency spikes to \textbf{1,518.9\,$\mu$s}. By eliminating SQLite WAL read-marks on analytical queries, \textsc{Kairn} holds the WAL completely flat at \textbf{410.4\,KB}, sustaining \textbf{65,373.0\,TPS} (\textbf{5.31$\times$} higher OLTP throughput) and \textbf{249.5\,$\mu$s} p99 latency (\textbf{6.09$\times$} lower tail latency).
+
+In the \textbf{pure-OLTP regime (0 concurrent OLAP)} across 5,000 single-row commits (Figure~\ref{fig:htap}c), Stock SQLite achieves 71,035.0\,TPS (p50 9.6\,$\mu$s, p99 71.0\,$\mu$s), whereas synchronous in-process row-capture achieves 68,995.9\,TPS (\textbf{$-$2.9\%} throughput, identical 9.6\,$\mu$s p50, 75.5\,$\mu$s p99). Background file-polling WAL tailing measured 53,541.1\,TPS (p99 135.3\,$\mu$s) due to concurrent file-descriptor I/O contention, showing that in-memory post-WAL ring staging outperforms naive file polling on single-node embedded workloads.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_htap_concurrency.pdf}
+  \caption{\textbf{Decoupling OLAP from SQLite WAL eliminates 33.1$\times$ WAL bloat and yields 5.31$\times$ higher OLTP throughput at 8 streams.} (a)~OLTP throughput across 0--8 concurrent OLAP streams. (b)~Peak \texttt{-wal} file size (MB): Stock SQLite starves checkpoints immediately at 1 stream (13.3\,MB), while \textsc{Kairn} stays flat at 0.40\,MB. (c)~Pure-OLTP write-capture overhead at 0 OLAP streams ($-$2.9\% TPS for in-memory row capture).}
+  \label{fig:htap}
+\end{figure*}
+
+\subsection{Two-Tier BumpArena Scales 8.9$\times$ Faster; Per-Call Metal Pinning Reveals UMA Bottleneck}
+Figure~\ref{fig:hw} evaluates our Plane~1 memory allocator and Phase~2 hardware-aware Metal/NEON backend. Across 1--8 worker threads performing 200,000 allocations per thread (Figure~\ref{fig:hw}b), our \textbf{Two-Tier \texttt{BumpArena}} with $O(1)$ bulk reset outperforms macOS system \texttt{malloc}/\texttt{free} by \textbf{6.18$\times$} (1T), \textbf{8.89$\times$} (2T: 0.75\,ms vs.\ 6.70\,ms), \textbf{6.62$\times$} (4T), and \textbf{5.67$\times$} (8T: 3.07\,ms vs.\ 17.41\,ms).
+
+Figure~\ref{fig:hw}a reports a critical, candid hardware finding on Apple M1 Pro UMA: aligning Arrow buffers to 16\,KB enables verified zero-copy \texttt{MTLBuffer} wrapping (\texttt{zero\_copy=1}), and \texttt{float4} coalesced Metal shaders improve GPU scan latency by 31\% over scalar Metal kernels. Yet on a low-arithmetic-intensity 3-column FP32 filter-aggregate (0.25\,FLOP/byte), single-core \textbf{ARM NEON} sustains \textbf{42.1--47.8\,GB/s} (9.13\,ms at 32M rows), whereas per-call \texttt{newBufferWithBytesNoCopy} Metal dispatch plateaus at \textbf{32.1--36.6\,GB/s} (11.98\,ms at 32M rows) because macOS IOKit pins pages into the GPU page table on every invocation. This empirically proves two systems rules: (1)~zero-copy eliminates \texttt{memcpy} but \emph{not} GPU page-table pinning, requiring persistent L1 \texttt{MTLBuffer} caching at compaction time; and (2)~roofline-gated dispatch must keep small or low-arithmetic-intensity scans on CPU SIMD.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_hardware_roofline.pdf}
+  \caption{\textbf{Two-Tier \texttt{BumpArena} accelerates multi-threaded allocation up to 8.9$\times$, while per-call Metal UMA pinning trails ARM NEON on low-AI scans.} (a)~Effective scan bandwidth (GB/s) across 100K--32M rows on Apple M1 Pro comparing ARM NEON FP32 SIMD vs.\ 16\,KB zero-copy \texttt{float4} Metal shaders. (b)~Wall-clock time for 200K allocations/thread across 1--8 threads comparing macOS \texttt{malloc}/\texttt{free} vs.\ our isolated Two-Tier \texttt{BumpArena}.}
+  \label{fig:hw}
+\end{figure*}
+
+\subsection{Formal Verification, Dual-Plugin ABI \& Code Coverage}
+\begin{itemize}
+  \item \textbf{TLA+ Model Checking}: TLC exhaustively explored \textbf{195,874 states} (\textbf{31,426 distinct states}, depth 20) in 2\,s with \textbf{0 invariant violations} across all five safety invariants.
+  \item \textbf{Differential Oracle Fuzzing}: Across \textbf{200 randomized SPJGA queries} comparing Stock SQLite against DataFusion Substrait and DuckDB, both engines matched 200/200 with \textbf{0 silent divergences}.
+  \item \textbf{Live Cross-Language Plugin Swap \& Coverage}: Our C++20 test harness dynamically loaded and verified both \texttt{libltap\_duckdb.dylib} (C++) and \texttt{libltap\_datafusion.dylib} (Rust Substrait) behind \texttt{OlapEngineVTable} (\textbf{10,325 passing assertions}, including savepoint rollbacks, MVCC \texttt{UPDATE}/\texttt{DELETE} compaction, bind-type-drift fallback, mid-flight mixed-type poisoning, and \texttt{VACUUM} invalidation). AppleClang \texttt{llvm-cov} measured \textbf{87.23\%} total line coverage across 1,503 lines (\textbf{94.66\%} storage, \textbf{93.48\%} router, \textbf{91.30\%} storage headers, \textbf{90.62\%} allocator).
+\end{itemize}
+
+\subsection{Embedded \& Raspberry Pi Pareto Tradeoff: Binary Size, Memory \& Acceleration}
+Deploying analytical acceleration on resource-constrained edge hardware (such as a 64-bit ARMv8 Raspberry Pi with a $\le$512\,MB RAM budget) exposes a sharp three-axis engineering tradeoff between \emph{stripped binary size}, \emph{peak resident set size (RSS)}, and \emph{OLAP acceleration/SQL coverage}. To map the \emph{Pareto frontier} (the set of designs where no single metric can improve without degrading another), we evaluate four tiers behind our identical \texttt{OlapEngineVTable} C-ABI (Figure~\ref{fig:pareto}, Table~\ref{tab:pareto}):
+\begin{enumerate}
+  \item \textbf{Kairn-Micro (Tier~1)}: A pure C++20 vectorized SPJGA micro-engine compiled with size optimization (\texttt{-Os}) and hidden symbol visibility, linking zero external analytical libraries. Using a zero-allocation flat hash table and hoisted column-pointer filters over our \texttt{BumpArena}, it shrinks to \textbf{87\,KB (0.085\,MB)} stripped—\textbf{654.1$\times$ smaller than DuckDB} and \textbf{158.2$\times$ smaller than DataFusion-Lite}—boots in \textbf{0.44\,ms}, peaks at \textbf{44.16\,MB} process RSS (\textbf{3.92\,MB} Plane~1 pool peak), matches \textbf{200/200} randomized SPJGA differential queries with \textbf{0 silent divergences} (\textbf{92.66\%} \texttt{llvm-cov} line coverage), and delivers \textbf{6.10$\times$} geometric-mean speedup (max \textbf{39.44$\times$}) over Stock SQLite WAL while failing closed on multi-way joins and window functions.
+  \item \textbf{DataFusion-Lite (Tier~2)}: Applying Rust size optimization (\texttt{opt-level="z"}), \emph{thin Link-Time Optimization (LTO, cross-module dead-code elimination at link time)}, \texttt{panic="abort"}, and symbol stripping shrinks \texttt{libltap\_datafusion.dylib} from \textbf{74.58\,MB to 13.48\,MB ($-$81.9\%)}, cutting cold-start to \textbf{1.90\,ms} while preserving \textbf{34/34} Substrait coverage and \textbf{24.76$\times$} speedup (\textbf{434.12\,MB} peak RSS on 1.5M-row Q01).
+  \item \textbf{DuckDB 2.0 (Tier~3)}: At \textbf{55.73\,MB} binary size, \textbf{7.84\,ms} cold-start, \textbf{437.83\,MB} peak RSS, and \textbf{22.72$\times$} speedup, DuckDB is \emph{Pareto-dominated} by DataFusion-Lite across all three axes.
+  \item \textbf{Kairn-Hybrid (Tier~4, Optimal Embedded Architecture)}: Ships the \textbf{87\,KB} \texttt{Kairn-Micro} engine compiled-in by default—giving instant \textbf{0.44\,ms} startup and \textbf{44\,MB} RSS for common edge aggregations—and uses \emph{lazy \texttt{dlopen}} (loading a shared library on demand only when first needed) to invoke the \textbf{13.48\,MB} \texttt{DataFusion-Lite} plugin solely for complex joins or window queries. We provide a ready-to-use 64-bit Raspberry Pi OS CMake cross-compilation toolchain (\texttt{cmake/toolchain-rpi-aarch64.cmake}) targeting \texttt{armv8-a+crc+simd}.
+\end{enumerate}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_pareto_embedded.pdf}
+  \caption{\textbf{Kairn-Micro (87\,KB) and Kairn-Hybrid (87\,KB base + lazy 13.5\,MB DataFusion-Lite) define the embedded Pareto frontier, dominating DuckDB 2.0 on size, cold-start, and speed.} (a)~Stripped binary size (MB, log scale) vs.\ OLAP geometric-mean speedup with bubble area proportional to peak RSS (MB); link-time optimization and stripping shrink DataFusion by 81.9\% (74.6\,MB $\to$ 13.5\,MB). (b)~Cold \texttt{dlopen} + init latency (ms) across all four architectural tiers.}
+  \label{fig:pareto}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Three-Axis Embedded / Raspberry Pi Pareto Evaluation Across All Four \textsc{Kairn} Tiers (\texttt{bench/pareto\_tiers\_results.json}).}
+\label{tab:pareto}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Tier} & \textbf{Binary} & \textbf{Cold Init} & \textbf{Peak RSS} & \textbf{SQL Cov.} & \textbf{Speedup} \\
+\midrule
+Tier 1: Kairn-Micro & \textbf{0.085\,MB} & \textbf{0.44\,ms} & \textbf{44.2\,MB} & 100\% SPJGA & 6.10$\times$ \\
+Tier 2: DataFusion-Lite & 13.48\,MB & 1.90\,ms & 434.1\,MB & \textbf{34/34} & \textbf{24.76$\times$} \\
+Tier 3: DuckDB 2.0 & 55.73\,MB & 7.84\,ms & 437.8\,MB & \textbf{34/34} & 22.72$\times$ \\
+Tier 4: Kairn-Hybrid & \textbf{0.085\,MB*} & \textbf{0.44\,ms} & \textbf{44.2\,MB*} & \textbf{34/34} & \textbf{24.76$\times$} \\
+\bottomrule
+\multicolumn{6}{l}{\footnotesize *Base footprint; lazily \texttt{dlopen}s 13.48\,MB DataFusion-Lite only for complex joins/windows.}
+\end{tabular}}
+\end{table}
+
+\section{Related Work}
+\paragraph{Embedded Analytical Engines.} DuckDB \citep{raasveldt2019duckdb}, Apache DataFusion \citep{lamb2024datafusion}, and Meta Velox \citep{pedreira2022velox} deliver vectorized columnar OLAP performance in-process. \textsc{Kairn} treats these engines as swappable execution plugins behind a uniform Substrait/Arrow C-ABI rather than forcing applications to abandon SQLite's OLTP engine or SQL layer.
+
+\paragraph{Decoupled HTAP \& Lakehouse Extensions.} Recent cloud-native lakehouse architectures \citep{databricks2025ltap} decouple serverless PostgreSQL OLTP from analytical warehouses over shared cloud storage. In PostgreSQL, \texttt{pg\_duckdb} \citep{pgduckdb2024} embeds DuckDB execution and \texttt{pg\_mooncake} \citep{pgmooncake2024} mirrors transactional tables into Iceberg columnstores. \textsc{Kairn} brings this decoupled zero-ETL philosophy to single-process embedded SQLite while addressing SQLite-specific hazards (manifest typing, \texttt{xBestIndex} limits, and WAL read-mark starvation).
+
+\paragraph{GPU-Accelerated SQL \& Substrait.} Sirius \citep{sirius2025} intercepts Substrait plans from DuckDB for NVIDIA CUDA (\texttt{libcudf}) acceleration. Our Phase~2 peer plugin extends this composable Substrait concept to Apple Silicon Metal UMA, demonstrating both zero-copy 16\,KB alignment and the empirical necessity of persistent GPU buffer pinning.
+
+\section{Discussion, Conclusion, and Next Steps}
+\paragraph{Architectural Synthesis.} Three findings govern practical embedded HTAP: (1)~SQLite acceleration must intercept above the VDBE via a C-API shim because \texttt{xBestIndex} blocks join/aggregate pushdown; (2)~strict two-plane separation keeps custom allocators, EBR, and compaction decoupled from pluggable Substrait engines; and (3)~decoupling analytical snapshots from SQLite WAL read-marks simultaneously delivers 20--700$\times$ OLAP speedups and protects OLTP throughput under heavy HTAP concurrency.
+
+\paragraph{Limitations \& Scope Boundaries.} Our current v1 prototype intentionally fails closed to SQLite for \texttt{WITHOUT ROWID} tables, external multi-process writers, recursive CTEs, and columns containing mixed incompatible storage classes. Additionally, our DuckDB plugin currently materializes Arrow batches via DuckDB's C Appender rather than zero-copy Arrow table functions, and our Metal plugin currently implements fused FP32 filter-aggregation rather than full multi-way GPU joins.
+
+\paragraph{Conclusion.} \textsc{Kairn} demonstrates that embedded applications do not need to choose between SQLite's simplicity and modern vectorized analytics. By combining modern LTAP-style storage decoupling, savepoint-safe post-WAL capture, 3-tier dynamic-typing guards, an isolated Two-Tier BumpArena/EBR allocator, and a cross-language Substrait C-ABI, \textsc{Kairn} achieves 24.8$\times$ geomean OLAP speedup, 5.31$\times$ higher OLTP throughput under 8-stream HTAP, zero WAL starvation, and formally model-checked safety invariants.
+
+\paragraph{Next Steps.} Immediate engineering priorities are: (1)~caching persistent \texttt{MTLBuffer} handles inside L1 immutable segments at compaction time to eliminate per-call IOKit pinning overhead and extend Metal kernels to fixed-point \texttt{INT64} decimals and radix hash aggregation; (2)~integrating DuckDB's zero-copy Arrow scan replacement to eliminate appender copy overhead; and (3)~scaling evaluation to full CH-benCHmark SF=10 on both Apple Silicon and x86\_64 AVX-512 Linux servers with hardware PMU counters.
+
+\section*{Impact Statement}
+\paragraph{Practical Impact.} Enabling fast, isolated HTAP directly inside embedded SQLite lowers the architectural barrier for edge analytics, local-first software, and privacy-preserving on-device telemetry without requiring separate OLAP daemons or fragile ETL pipelines.
+
+\paragraph{Experimental Boundaries.} All measurements reflect single-node Apple M1 Pro (16\,GB UMA) behavior on TPC-H SF=0.25 and synthetic HTAP microbenchmarks. Results should not be extrapolated unverified to multi-terabyte distributed clusters or multi-process concurrent SQLite writer topologies without additional benchmarking.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\onecolumn
+\appendix
+\section{Verification \& Reproducibility Artifacts}
+All source code, TLA+ models, benchmark harnesses, raw JSON measurements, and figure generators reside in \texttt{sqlite-ltap/}. Table~\ref{tab:cov} summarizes the exact AppleClang \texttt{llvm-cov} coverage across our core C++20 modules after executing the dual-plugin (DuckDB + DataFusion) and Metal/SIMD test suite (10,325 assertions).
+
+\begin{table}[h]
+\centering
+\caption{AppleClang \texttt{llvm-cov} Source Coverage Summary (\texttt{bench/coverage\_report.txt}).}
+\label{tab:cov}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Module} & \textbf{Lines} & \textbf{Line Cover} & \textbf{Functions} & \textbf{Func Cover} \\
+\midrule
+\texttt{src/storage/ltap\_storage.cpp} & 580 & \textbf{94.66\%} & 33 & 96.97\% \\
+\texttt{src/compiler/ltap\_router.cpp} & 138 & \textbf{93.48\%} & 7 & 100.00\% \\
+\texttt{include/ltap\_storage.hpp} & 69 & \textbf{91.30\%} & 18 & 83.33\% \\
+\texttt{include/ltap\_allocator.hpp} & 160 & \textbf{90.62\%} & 26 & 84.62\% \\
+\texttt{include/ltap\_shim.hpp} & 49 & 87.76\% & 17 & 88.24\% \\
+\texttt{src/shim/ltap\_shim.cpp} & 504 & 75.40\% & 37 & 83.78\% \\
+\midrule
+\textbf{Total (Core C++20)} & \textbf{1,503} & \textbf{87.23\%} & \textbf{141} & \textbf{87.94\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

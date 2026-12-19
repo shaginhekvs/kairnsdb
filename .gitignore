@@ -1,0 +1,40 @@
+# CMake & C++ build directories
+build/
+build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.profraw
+*.profdata
+
+# Rust Cargo build artifacts
+plugins/datafusion/target/
+
+# Python virtualenvs, caches & downloaded datasets/extensions
+.venv/
+**/.venv/
+__pycache__/
+*.pyc
+bench/engine-bakeoff/data_sf*/
+bench/engine-bakeoff/duckdb_ext/
+
+# TLA+ downloaded jar and state dumps
+tla/tla2tools.jar
+tla/states/
+
+# LaTeX intermediates & rendered QA previews (keep main.pdf & kairn_paper.pdf)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.xdv
+paper/preview_pages/
+paper/sqlite_ltap_paper.pdf
+
+# Temp databases & OS metadata
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

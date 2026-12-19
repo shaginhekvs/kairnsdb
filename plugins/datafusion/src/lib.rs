@@ -1,0 +1,312 @@
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::sync::Arc;
+
+use arrow::array::{RecordBatch, RecordBatchReader};
+use arrow::datatypes::SchemaRef;
+use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::record_batch::RecordBatchIterator;
+use datafusion::datasource::MemTable;
+use datafusion::prelude::SessionContext;
+use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
+use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+use datafusion_substrait::substrait::proto::Plan as SubstraitPlan;
+use prost::Message;
+use tokio::runtime::Runtime;
+
+const SQLITE_LTAP_PLUGIN_ABI_VERSION: u32 = 1;
+const LTAP_CAP_SUBSTRAIT_V1: u64 = 1 << 0;
+const LTAP_CAP_SQLITE_SEM_V1: u64 = 1 << 1;
+const LTAP_CAP_SPILL_TO_DISK: u64 = 1 << 3;
+const LTAP_CAP_SQL_FALLBACK: u64 = 1 << 6;
+
+#[repr(C)]
+pub struct OlapCapabilities {
+    pub abi_version: u32,
+    pub engine_name: *const c_char,
+    pub capability_flags: u64,
+    pub supported_extension_uris: *const *const c_char,
+    pub num_extension_uris: usize,
+}
+
+#[repr(C)]
+pub struct SnapshotToken {
+    pub snapshot_lsn: u64,
+    pub wal_mx_frame: u64,
+    pub wal_salt1: u32,
+    pub wal_salt2: u32,
+    pub manifest_json: *const c_char,
+    pub table_provider_ctx: *mut c_void,
+    pub open_table_stream: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            table_name: *const c_char,
+            snapshot_lsn: u64,
+            out_stream: *mut FFI_ArrowArrayStream,
+        ) -> c_int,
+    >,
+}
+
+#[repr(C)]
+pub struct OlapEngineVTable {
+    pub get_capabilities: Option<unsafe extern "C" fn(*mut c_void) -> OlapCapabilities>,
+    pub compile_substrait: Option<
+        unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void, *mut *mut c_char) -> c_int,
+    >,
+    pub compile_sql: Option<
+        unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void, *mut *mut c_char) -> c_int,
+    >,
+    pub execute: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const SnapshotToken,
+            *mut FFI_ArrowArrayStream,
+            *mut *mut c_char,
+        ) -> c_int,
+    >,
+    pub cancel: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub destroy_plan: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    pub free_error: Option<unsafe extern "C" fn(*mut c_void, *mut c_char)>,
+    pub destroy_engine: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+struct DataFusionEngine {
+    rt: Runtime,
+}
+
+enum CompiledPlan {
+    SubstraitBytes(Vec<u8>, Vec<String>),
+    SqlText(String, Vec<String>),
+}
+
+static ENGINE_NAME: &[u8] = b"datafusion-substrait-rust\0";
+
+fn extract_tables(sql: &str) -> Vec<String> {
+    let toks: Vec<&str> = sql.split_whitespace().collect();
+    let mut out = Vec::new();
+    for i in 0..toks.len().saturating_sub(1) {
+        let u = toks[i].to_uppercase();
+        if u == "FROM" || u == "JOIN" {
+            let clean = toks[i + 1]
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ')' | '"' | '`' | '[' | ']'))
+                .to_lowercase();
+            if !clean.is_empty() && !clean.starts_with('(') && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+fn make_c_err(msg: &str) -> *mut c_char {
+    CString::new(msg).unwrap_or_else(|_| CString::new("err").unwrap()).into_raw()
+}
+
+unsafe extern "C" fn df_get_capabilities(_engine: *mut c_void) -> OlapCapabilities {
+    OlapCapabilities {
+        abi_version: SQLITE_LTAP_PLUGIN_ABI_VERSION,
+        engine_name: ENGINE_NAME.as_ptr() as *const c_char,
+        capability_flags: LTAP_CAP_SUBSTRAIT_V1
+            | LTAP_CAP_SQLITE_SEM_V1
+            | LTAP_CAP_SPILL_TO_DISK
+            | LTAP_CAP_SQL_FALLBACK,
+        supported_extension_uris: std::ptr::null(),
+        num_extension_uris: 0,
+    }
+}
+
+unsafe extern "C" fn df_compile_substrait(
+    _engine: *mut c_void,
+    pb: *const u8,
+    len: usize,
+    out_plan: *mut *mut c_void,
+    err_msg: *mut *mut c_char,
+) -> c_int {
+    if pb.is_null() || len == 0 || out_plan.is_null() {
+        if !err_msg.is_null() {
+            *err_msg = make_c_err("null substrait buffer");
+        }
+        return -1;
+    }
+    let slice = std::slice::from_raw_parts(pb, len);
+    if SubstraitPlan::decode(slice).is_err() {
+        if !err_msg.is_null() {
+            *err_msg = make_c_err("invalid substrait protobuf");
+        }
+        return -1;
+    }
+    let plan = Box::new(CompiledPlan::SubstraitBytes(slice.to_vec(), Vec::new()));
+    *out_plan = Box::into_raw(plan) as *mut c_void;
+    0
+}
+
+unsafe extern "C" fn df_compile_sql(
+    _engine: *mut c_void,
+    sql: *const c_char,
+    out_plan: *mut *mut c_void,
+    err_msg: *mut *mut c_char,
+) -> c_int {
+    if sql.is_null() || out_plan.is_null() {
+        if !err_msg.is_null() {
+            *err_msg = make_c_err("null sql");
+        }
+        return -1;
+    }
+    let s = CStr::from_ptr(sql).to_string_lossy().into_owned();
+    let tables = extract_tables(&s);
+    let plan = Box::new(CompiledPlan::SqlText(s, tables));
+    *out_plan = Box::into_raw(plan) as *mut c_void;
+    0
+}
+
+unsafe extern "C" fn df_execute(
+    engine_ptr: *mut c_void,
+    plan_ptr: *mut c_void,
+    snap: *const SnapshotToken,
+    out_stream: *mut FFI_ArrowArrayStream,
+    err_msg: *mut *mut c_char,
+) -> c_int {
+    let eng = &*(engine_ptr as *const DataFusionEngine);
+    let plan = &*(plan_ptr as *const CompiledPlan);
+    let snap_ref = &*snap;
+
+    let open_fn = match snap_ref.open_table_stream {
+        Some(f) => f,
+        None => {
+            if !err_msg.is_null() {
+                *err_msg = make_c_err("missing open_table_stream");
+            }
+            return -1;
+        }
+    };
+
+    let tables = match plan {
+        CompiledPlan::SqlText(_, t) | CompiledPlan::SubstraitBytes(_, t) => t.clone(),
+    };
+
+    let ctx = SessionContext::new();
+    for tname in &tables {
+        let c_name = CString::new(tname.as_str()).unwrap();
+        let mut ffi_stream = FFI_ArrowArrayStream::empty();
+        let rc = open_fn(
+            snap_ref.table_provider_ctx,
+            c_name.as_ptr(),
+            snap_ref.snapshot_lsn,
+            &mut ffi_stream as *mut FFI_ArrowArrayStream,
+        );
+        if rc != 0 {
+            if !err_msg.is_null() {
+                *err_msg = make_c_err(&format!("failed to open stream for {tname}"));
+            }
+            return -1;
+        }
+        let reader = match ArrowArrayStreamReader::try_new(ffi_stream) {
+            Ok(r) => r,
+            Err(e) => {
+                if !err_msg.is_null() {
+                    *err_msg = make_c_err(&format!("arrow stream error: {e}"));
+                }
+                return -1;
+            }
+        };
+        let schema: SchemaRef = reader.schema();
+        let batches: Vec<RecordBatch> = reader.filter_map(|b| b.ok()).collect();
+        let mem = match MemTable::try_new(schema, vec![batches]) {
+            Ok(m) => m,
+            Err(e) => {
+                if !err_msg.is_null() {
+                    *err_msg = make_c_err(&format!("memtable error: {e}"));
+                }
+                return -1;
+            }
+        };
+        let _ = ctx.register_table(tname.as_str(), Arc::new(mem));
+    }
+
+    let exec_res: Result<(SchemaRef, Vec<RecordBatch>), String> = eng.rt.block_on(async {
+        match plan {
+            CompiledPlan::SqlText(sql, _) => {
+                // Compile SQL -> Optimize -> Substrait Protobuf -> DataFusion Substrait Consumer (true Substrait roundtrip!)
+                let df = ctx.sql(sql).await.map_err(|e| e.to_string())?;
+                let optimized = ctx.state().optimize(df.logical_plan()).map_err(|e| e.to_string())?;
+                let sub_plan = to_substrait_plan(&optimized, &ctx)
+                    .map_err(|e| e.to_string())?;
+                let consumed = from_substrait_plan(&ctx, &sub_plan)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let out_df = ctx.execute_logical_plan(consumed).await.map_err(|e| e.to_string())?;
+                let schema = Arc::new(out_df.schema().as_arrow().clone());
+                let batches = out_df.collect().await.map_err(|e| e.to_string())?;
+                Ok((schema, batches))
+            }
+            CompiledPlan::SubstraitBytes(bytes, _) => {
+                let sub_plan = SubstraitPlan::decode(bytes.as_slice()).map_err(|e| e.to_string())?;
+                let consumed = from_substrait_plan(&ctx, &sub_plan)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let out_df = ctx.execute_logical_plan(consumed).await.map_err(|e| e.to_string())?;
+                let schema = Arc::new(out_df.schema().as_arrow().clone());
+                let batches = out_df.collect().await.map_err(|e| e.to_string())?;
+                Ok((schema, batches))
+            }
+        }
+    });
+
+    match exec_res {
+        Ok((schema, batches)) => {
+            let iter = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+            let ffi_out = FFI_ArrowArrayStream::new(Box::new(iter));
+            std::ptr::write(out_stream, ffi_out);
+            0
+        }
+        Err(e) => {
+            if !err_msg.is_null() {
+                *err_msg = make_c_err(&e);
+            }
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn df_cancel(_engine: *mut c_void, _plan: *mut c_void) {}
+unsafe extern "C" fn df_destroy_plan(_engine: *mut c_void, plan_ptr: *mut c_void) {
+    if !plan_ptr.is_null() {
+        let _ = Box::from_raw(plan_ptr as *mut CompiledPlan);
+    }
+}
+unsafe extern "C" fn df_free_error(_engine: *mut c_void, err: *mut c_char) {
+    if !err.is_null() {
+        let _ = CString::from_raw(err);
+    }
+}
+unsafe extern "C" fn df_destroy_engine(engine_ptr: *mut c_void) {
+    if !engine_ptr.is_null() {
+        let _ = Box::from_raw(engine_ptr as *mut DataFusionEngine);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sqlite_ltap_plugin_init(
+    _config_json: *const c_char,
+    out_engine: *mut *mut c_void,
+    out_vtable: *mut OlapEngineVTable,
+) -> c_int {
+    let rt = match Runtime::new() {
+        Ok(r) => r,
+        Err(_) => return -1,
+    };
+    let eng = Box::new(DataFusionEngine { rt });
+    *out_engine = Box::into_raw(eng) as *mut c_void;
+    *out_vtable = OlapEngineVTable {
+        get_capabilities: Some(df_get_capabilities),
+        compile_substrait: Some(df_compile_substrait),
+        compile_sql: Some(df_compile_sql),
+        execute: Some(df_execute),
+        cancel: Some(df_cancel),
+        destroy_plan: Some(df_destroy_plan),
+        free_error: Some(df_free_error),
+        destroy_engine: Some(df_destroy_engine),
+    };
+    0
+}

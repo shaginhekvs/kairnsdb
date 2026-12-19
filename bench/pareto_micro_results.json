@@ -1,0 +1,14 @@
+{
+  "n_rows": 100000,
+  "queries_tested": 200,
+  "queries_matched": 200,
+  "silent_divergences": 0,
+  "fail_closed_verified": true,
+  "cold_start_ms": 0.432958,
+  "geomean_speedup_vs_sqlite": 6.10249,
+  "max_speedup_vs_sqlite": 39.4387,
+  "avg_micro_ms": 1.8593,
+  "avg_sqlite_ms": 11.9711,
+  "pool_peak_mb": 3.92188,
+  "process_peak_rss_mb": 44.1562
+}

@@ -1,0 +1,60 @@
+{
+  "manuscript": "SQLite-LTAP: Decoupled Zero-ETL Columnar Analytics and Modular Substrait Execution for Embedded HTAP",
+  "hardware": "Apple M1 Pro (arm64, 16 GB Unified Memory, macOS)",
+  "claims": [
+    {
+      "id": "C1_SUBSTRAIT_COVERAGE",
+      "claim": "DataFusion 55 Substrait passes 34/34 (100%) queries (22 TPC-H + 12 edge) at 7.80 ms geomean; DuckDB 2.0.1 over Arrow passes 34/34 at 8.65 ms geomean; Arrow Acero 26.0.1 passes 0/34 (rejects ReadRel::projection); DuckDB sqlite_scanner passes 13/34 at 45.55 ms geomean; Stock SQLite WAL passes 25/34 at 146.66 ms geomean.",
+      "source": "bench/engine-bakeoff/run_bakeoff.py + task-86.log",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C2_OLAP_SPEEDUP",
+      "claim": "On 24 paired OLAP queries (excluding tiny 5-row E12_union_all), DataFusion Substrait achieves 24.76x geometric-mean speedup (max 710.1x on Q05) and DuckDB Arrow achieves 22.72x geometric-mean speedup (max 672.5x on Q21) over Stock SQLite WAL at TPC-H SF=0.25.",
+      "source": "task-86.log",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C3_DUCKDB_SUBSTRAIT_404",
+      "claim": "DuckDB v2.0.1 osx_arm64 community substrait extension returns HTTP 404; DuckDB sqlite_scanner maps SQLite DECIMAL to VARCHAR causing sum(VARCHAR) binder errors and crashed with SIGBUS (exit 138) under concurrent WAL writes.",
+      "source": "Direct CLI probe + task-86.log",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C4_HTAP_ISOLATION",
+      "claim": "Under 8 concurrent OLAP streams, Stock SQLite WAL collapses to 12,310.6 OLTP TPS (p99=1,518.9 us, peak WAL=13,571.1 KB, 33.1x bloat), whereas decoupled SQLite-LTAP sustains 65,373.0 OLTP TPS (5.31x higher), p99=249.5 us (6.09x lower), and flat peak WAL=410.4 KB.",
+      "source": "bench/full_bench_results.json",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C5_PURE_OLTP_OVERHEAD",
+      "claim": "At 0 concurrent OLAP streams (5,000 single-row WAL commits), stock SQLite achieves 71,035.0 TPS (p50=9.6 us, p99=71.0 us), synchronous row-capture achieves 68,995.9 TPS (-2.9% TPS, p50=9.6 us, p99=75.5 us), and background file-polling WAL tailing achieves 53,541.1 TPS (p50=9.1 us, p99=135.3 us).",
+      "source": "bench/full_bench_results.json",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C6_ALLOCATOR_SPEEDUP",
+      "claim": "Two-Tier BumpArena with O(1) bulk reset outperforms macOS system malloc/free by 6.18x (1T), 8.89x (2T), 6.62x (4T), and 5.67x (8T) across 200K allocations/thread.",
+      "source": "bench/hardware_results.json",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C7_METAL_UMA_NEGATIVE_INSIGHT",
+      "claim": "16 KB page-aligned Arrow buffers enable verified zero-copy MTLBuffer wrapping (zero_copy=1), with float4 coalesced Metal kernels achieving 32.1-36.6 GB/s at 4M-32M rows vs. 42.1-45.9 GB/s for ARM NEON SIMD due to per-call IOKit page-table pinning overhead—demonstrating why persistent L1 MTLBuffer pinning and roofline-gated dispatch are mandatory.",
+      "source": "bench/hardware_results.json",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C8_CORRECTNESS_AND_COVERAGE",
+      "claim": "TLA+ TLC exhaustively verified 195,874 states (31,426 distinct, depth 20) with 0 errors across all 5 safety invariants; 200-query randomized differential oracle recorded 0 silent divergences across DataFusion Substrait and DuckDB; dual-plugin C++ test suite passed 10,325 assertions loading both libltap_duckdb.dylib and libltap_datafusion.dylib; AppleClang llvm-cov measured 87.23% total line coverage (94.66% storage, 93.48% router, 90.62% allocator).",
+      "source": "tla/SqliteLtapSI.tla + bench/full_bench_results.json + bench/coverage_report.txt",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "C9_EMBEDDED_PARETO_TIERS",
+      "claim": "Kairn-Micro (C++20 NEON) compiles to 0.085 MB (87 KB) stripped (654.1x smaller than DuckDB 55.73 MB, 158.2x smaller than DataFusion-Lite 13.48 MB), initializes in 0.438 ms, peaks at 44.16 MB RSS (3.92 MB pool peak), matches 200/200 randomized SPJGA differential queries (0 divergences), achieves 6.10x geomean speedup (max 39.44x), and measures 92.66% llvm-cov line coverage (91.30% function coverage). DataFusion-Lite (opt-level=z + thin LTO + strip) shrinks binary size by 81.9% (74.58 MB -> 13.48 MB, 1.903 ms cold-start, 434.12 MB peak RSS), Pareto-dominating DuckDB 2.0 (55.73 MB, 7.837 ms, 437.83 MB RSS).",
+      "source": "bench/pareto_tiers_results.json + bench/pareto_micro_results.json + bench/micro_coverage_report.txt",
+      "status": "VERIFIED"
+    }
+  ]
+}

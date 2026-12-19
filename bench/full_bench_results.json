@@ -1,0 +1,123 @@
+{
+  "differential_oracle": {
+    "queries_tested": 200,
+    "datafusion_substrait_matched": 200,
+    "duckdb_matched": 200,
+    "silent_divergences": 0
+  },
+  "htap_concurrency_sweep": [
+    {
+      "olap_streams": 0,
+      "mode": "pure_oltp",
+      "oltp_tps": 59358.0,
+      "oltp_p50_us": 9.8,
+      "oltp_p99_us": 257.6,
+      "oltp_p999_us": 514.8,
+      "peak_wal_kb": 410.4,
+      "olap_completed": 0
+    },
+    {
+      "olap_streams": 1,
+      "mode": "sqlite_wal",
+      "oltp_tps": 40448.6,
+      "oltp_p50_us": 17.0,
+      "oltp_p99_us": 93.5,
+      "oltp_p999_us": 621.7,
+      "peak_wal_kb": 13571.1,
+      "olap_completed": 4
+    },
+    {
+      "olap_streams": 1,
+      "mode": "ltap_datafusion",
+      "oltp_tps": 29087.0,
+      "oltp_p50_us": 9.6,
+      "oltp_p99_us": 405.7,
+      "oltp_p999_us": 3844.3,
+      "peak_wal_kb": 410.4,
+      "olap_completed": 8
+    },
+    {
+      "olap_streams": 2,
+      "mode": "sqlite_wal",
+      "oltp_tps": 29383.6,
+      "oltp_p50_us": 19.7,
+      "oltp_p99_us": 271.8,
+      "oltp_p999_us": 991.3,
+      "peak_wal_kb": 13571.1,
+      "olap_completed": 6
+    },
+    {
+      "olap_streams": 2,
+      "mode": "ltap_datafusion",
+      "oltp_tps": 16100.3,
+      "oltp_p50_us": 9.2,
+      "oltp_p99_us": 1823.6,
+      "oltp_p999_us": 6457.8,
+      "peak_wal_kb": 410.4,
+      "olap_completed": 18
+    },
+    {
+      "olap_streams": 4,
+      "mode": "sqlite_wal",
+      "oltp_tps": 22840.5,
+      "oltp_p50_us": 15.3,
+      "oltp_p99_us": 519.2,
+      "oltp_p999_us": 2229.4,
+      "peak_wal_kb": 13571.1,
+      "olap_completed": 12
+    },
+    {
+      "olap_streams": 4,
+      "mode": "ltap_datafusion",
+      "oltp_tps": 26351.7,
+      "oltp_p50_us": 9.3,
+      "oltp_p99_us": 556.9,
+      "oltp_p999_us": 3060.1,
+      "peak_wal_kb": 410.4,
+      "olap_completed": 14
+    },
+    {
+      "olap_streams": 8,
+      "mode": "sqlite_wal",
+      "oltp_tps": 12310.6,
+      "oltp_p50_us": 15.0,
+      "oltp_p99_us": 1518.9,
+      "oltp_p999_us": 8847.2,
+      "peak_wal_kb": 13571.1,
+      "olap_completed": 32
+    },
+    {
+      "olap_streams": 8,
+      "mode": "ltap_datafusion",
+      "oltp_tps": 65373.0,
+      "oltp_p50_us": 8.7,
+      "oltp_p99_us": 249.5,
+      "oltp_p999_us": 738.2,
+      "peak_wal_kb": 410.4,
+      "olap_completed": 14
+    }
+  ],
+  "pure_oltp_write_ablation": {
+    "stock_sqlite_wal": {
+      "txns": 5000,
+      "tps": 71035.0,
+      "p50_us": 9.6,
+      "p99_us": 71.0,
+      "wal_bytes_tailed": 0
+    },
+    "sync_row_capture": {
+      "txns": 5000,
+      "tps": 68995.9,
+      "p50_us": 9.6,
+      "p99_us": 75.5,
+      "wal_bytes_tailed": 0
+    },
+    "async_wal_tailer": {
+      "txns": 5000,
+      "tps": 53541.1,
+      "p50_us": 9.1,
+      "p99_us": 135.3,
+      "wal_bytes_tailed": 4120032
+    }
+  }
+}

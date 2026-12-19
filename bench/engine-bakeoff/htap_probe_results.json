@@ -1,0 +1,20 @@
+{
+  "pure_oltp": {
+    "oltp_p50_us": 9.7,
+    "oltp_p99_us": 349.5,
+    "peak_wal_kb": 410.4,
+    "olap_done": 0
+  },
+  "sqlite_htap": {
+    "oltp_p50_us": 15.8,
+    "oltp_p99_us": 84.2,
+    "peak_wal_kb": 9008.5,
+    "olap_done": 2
+  },
+  "ltap_decoupled_htap": {
+    "oltp_p50_us": 9.8,
+    "oltp_p99_us": 487.1,
+    "peak_wal_kb": 410.4,
+    "olap_done": 5
+  }
+}

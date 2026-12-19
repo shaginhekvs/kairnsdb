@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kairn: Decoupled Zero-ETL Columnar Analytics and Modular Substrait Execution for Embedded HTAP</title>
+<style>
+  body { font-family: Georgia, "Times New Roman", serif; line-height: 1.62; color: #111827; max-width: 900px; margin: 2rem auto; padding: 0 1.5rem; background: #fff; }
+  header { border-top: 3px solid #111827; border-bottom: 1.5px solid #111827; padding: 1.2rem 0; text-align: center; margin-bottom: 1.5rem; }
+  h1 { font-size: 1.85rem; margin: 0 0 0.5rem 0; line-height: 1.25; }
+  .subtitle { color: #4B5563; font-style: italic; font-size: 0.95rem; }
+  .abstract { background: #F8FAFC; border-left: 4px solid #1B6CA8; padding: 1rem 1.25rem; margin: 1.5rem 0; font-size: 0.96rem; }
+  h2 { font-size: 1.35rem; margin-top: 2rem; border-bottom: 1px solid #E5E7EB; padding-bottom: 0.25rem; }
+  h3 { font-size: 1.08rem; margin-top: 1.3rem; color: #1B6CA8; }
+  figure { margin: 1.5rem 0; text-align: center; }
+  figure img { max-width: 100%; height: auto; border: 1px solid #E5E7EB; border-radius: 4px; }
+  figcaption { font-size: 0.88rem; color: #374151; text-align: left; margin-top: 0.5rem; }
+  table { width: 100%; border-collapse: collapse; margin: 1.2rem 0; font-size: 0.9rem; }
+  th, td { border-bottom: 1px solid #E5E7EB; padding: 0.5rem 0.6rem; text-align: left; }
+  th { border-top: 2px solid #111827; border-bottom: 1.5px solid #111827; background: #F9FAFB; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.88em; background: #F3F4F6; padding: 0.1em 0.3em; border-radius: 3px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.8rem; margin: 1.2rem 0; }
+  .kpi { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; padding: 0.8rem; text-align: center; }
+  .kpi .val { font-size: 1.35rem; font-weight: bold; color: #1B6CA8; }
+  .kpi .lbl { font-size: 0.8rem; color: #475569; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kairn: Decoupled Zero-ETL Columnar Analytics and Modular Substrait Execution for Embedded HTAP</h1>
+  <div class="subtitle">Keshav Singh</div>
+</header>
+
+<div class="kpi-grid">
+  <div class="kpi"><div class="val">24.8&times;</div><div class="lbl">Geomean OLAP Speedup (max 710.1&times;)</div></div>
+  <div class="kpi"><div class="val">5.31&times;</div><div class="lbl">Higher OLTP TPS at 8 OLAP Streams</div></div>
+  <div class="kpi"><div class="val">33.1&times;</div><div class="lbl">Smaller Peak WAL (410.4 KB flat)</div></div>
+  <div class="kpi"><div class="val">34 / 34</div><div class="lbl">DataFusion Substrait Coverage (100%)</div></div>
+</div>
+
+<div class="abstract">
+  <strong>Abstract.</strong> Embedded transactional applications rely heavily on SQLite for microsecond-latency OLTP, yet suffer severe performance collapse when analytical queries run concurrently. Two structural barriers prevent naive SQLite extensions from solving HTAP: SQLite's virtual table query-planning callback (<code>xBestIndex</code>, which negotiates single-table filter scans) cannot push down multi-table joins or aggregations, and long-running analytical readers pin Write-Ahead Log (WAL) read-marks (bookmarks recording the oldest active snapshot) that starve checkpoints. Reflecting recent industry trends toward decoupled transactional and analytical storage (LTAP), <strong>Kairn</strong> preserves SQLite's SQL layer and WAL OLTP engine while decoupling analytical storage and execution across a strict two-plane boundary. <em>Plane 1</em> captures committed row changes via SQLite's row/WAL callbacks (<code>sqlite3_preupdate_hook</code> for pre-mutation row deltas and <code>sqlite3_wal_hook</code> for post-WAL commit publication) through a savepoint-safe staging arena into 16 KB page-aligned Apache Arrow deltas, MVCC delete vectors, and Frame-of-Reference BitPacked L1 segments backed by an isolated Two-Tier BumpArena and Epoch-Based Reclamation (EBR, lock-free epoch-stamped memory reclamation) allocator. <em>Plane 2</em> exposes a pure C-ABI plugin contract (<code>OlapEngineVTable</code>) exchanging Substrait (a cross-engine relational plan format) and zero-copy Arrow streams across Rust DataFusion, C++ DuckDB, and an Apple Metal Unified Memory Architecture (UMA) / ARM NEON peer backend. On Apple M1 Pro at TPC-H SF=0.25, Kairn achieves <strong>24.8&times;</strong> geometric-mean OLAP speedup (up to <strong>710.1&times;</strong> on Q05) with <strong>34/34 (100%)</strong> Substrait coverage via DataFusion, while sustaining <strong>5.31&times;</strong> higher OLTP throughput, <strong>6.09&times;</strong> lower OLTP p99 latency, and <strong>33.1&times;</strong> smaller peak WAL footprint under 8 concurrent OLAP streams.
+</div>
+
+<h2>1. Two-Plane Architecture</h2>
+<p>Kairn intercepts SQL at the SQLite C-API (<code>sqlite3_prepare_v2/v3</code>), routes OLTP writes, point lookups, dirty open transactions, and unsupported constructs directly to Stock SQLite, and dispatches analytical queries across a stable <code>OlapEngineVTable</code> C-ABI. A 3-tier dynamic-typing guard (<code>STRICT</code> tables, per-segment 5-bit storage-class homogeneity masks + <code>|x| &lt; 2^53</code> promotion bounds, and fail-closed fallback) prevents silent semantic divergence.</p>
+<figure>
+  <img src="figures/fig_architecture.png" alt="Two-Plane Kairn Architecture">
+  <figcaption><strong>Figure 1. Strict Two-Plane Architecture of Kairn.</strong> Circled steps (1&ndash;6) trace SQLite C-API interception, untouched OLTP fast-path, post-WAL savepoint-safe CDC into Plane 1's 16 KB-aligned BumpArena/EBR columnar tier, Substrait dispatch across <code>OlapEngineVTable</code>, lock-free <code>SnapshotToken</code> reads with zero WAL read-marks, and zero-copy Arrow result streaming.</figcaption>
+</figure>
+
+<h2>2. Substrait SQL Coverage &amp; OLAP Speedup</h2>
+<figure>
+  <img src="figures/fig_olap_speedup.png" alt="Substrait Coverage and TPC-H Latency">
+  <figcaption><strong>Figure 2. DataFusion Substrait achieves 100% coverage (34/34) and 24.8&times; geometric-mean OLAP speedup over Stock SQLite WAL.</strong> Arrow Acero 26.0.1 fails 0/34 on standard <code>ReadRel::projection</code>; DuckDB <code>sqlite_scanner</code> passes 13/34 (mapping <code>DECIMAL</code> to <code>VARCHAR</code>) and crashed with <code>SIGBUS</code> (exit 138) under concurrent WAL writes.</figcaption>
+</figure>
+
+<table>
+  <thead><tr><th>Engine</th><th>Passed</th><th>Geomean</th><th>Paired Speedup</th><th>Max / Note</th></tr></thead>
+  <tbody>
+    <tr><td><strong>DataFusion 55 (Substrait)</strong></td><td><strong>34 / 34</strong></td><td><strong>7.80 ms</strong></td><td><strong>24.8&times;</strong></td><td><strong>710.1&times;</strong> (Q05)</td></tr>
+    <tr><td><strong>DuckDB 2.0.1 (Arrow LTAP)</strong></td><td><strong>34 / 34</strong></td><td>8.65 ms</td><td>22.7&times;</td><td>672.5&times; (Q21); v2.0.1 ext 404</td></tr>
+    <tr><td>DuckDB <code>sqlite_scanner</code></td><td>13 / 34</td><td>45.55 ms</td><td>~3.2&times;</td><td><code>SIGBUS</code> in concurrent HTAP</td></tr>
+    <tr><td>Stock SQLite WAL (Indexed)</td><td>25 / 34</td><td>146.66 ms</td><td>1.0&times;</td><td>0.09 ms on 5-row <code>UNION ALL</code></td></tr>
+    <tr><td>Arrow Acero 26.0.1 (Substrait)</td><td>0 / 34</td><td>&mdash;</td><td>&mdash;</td><td>Rejects <code>ReadRel::projection</code></td></tr>
+  </tbody>
+</table>
+
+<h2>3. HTAP Concurrency Isolation &amp; WAL Starvation</h2>
+<figure>
+  <img src="figures/fig_htap_concurrency.png" alt="HTAP Concurrency Sweep and WAL Bloat">
+  <figcaption><strong>Figure 3. Decoupling OLAP from SQLite WAL eliminates 33.1&times; WAL bloat and yields 5.31&times; higher OLTP throughput at 8 streams.</strong> At 8 streams, Stock SQLite WAL drops to 12,310.6 TPS (p99 1,518.9 &mu;s, 13,571.1 KB WAL), whereas Kairn sustains 65,373.0 TPS (p99 249.5 &mu;s, 410.4 KB flat WAL). Pure-OLTP write capture overhead at 0 OLAP is &minus;2.9% TPS (68,995.9 vs. 71,035.0 TPS).</figcaption>
+</figure>
+
+<h2>4. Hardware-Aware Execution &amp; Isolated Multi-Threaded Allocator</h2>
+<figure>
+  <img src="figures/fig_hardware_roofline.png" alt="Metal UMA vs NEON SIMD and BumpArena Scaling">
+  <figcaption><strong>Figure 4. Two-Tier BumpArena accelerates multi-threaded allocation up to 8.9&times; (2T), while per-call Metal UMA pinning trails ARM NEON on low-AI scans.</strong> Verified 16 KB zero-copy Metal wrapping (<code>zero_copy=1</code>) achieves 32.1&ndash;36.6 GB/s vs. 42.1&ndash;47.8 GB/s for ARM NEON due to per-call IOKit GPU page-table pinning, proving why persistent L1 <code>MTLBuffer</code> caching and roofline-gated dispatch are essential.</figcaption>
+</figure>
+
+<h2>5. Embedded &amp; Raspberry Pi Pareto Tradeoff</h2>
+<figure>
+  <img src="figures/fig_pareto_embedded.png" alt="3-Axis Embedded Pareto Frontier">
+  <figcaption><strong>Figure 5. Kairn-Micro (87 KB) and Kairn-Hybrid (87 KB base + lazy 13.5 MB DataFusion-Lite) define the embedded Pareto frontier.</strong> Link-time optimization and stripping shrink DataFusion by 81.9% (74.6 MB &rarr; 13.5 MB), while Kairn-Micro delivers 6.10&times; geomean speedup (max 39.44&times;) at 0.44 ms cold-start and 44.2 MB peak RSS with 200/200 differential oracle match (0 divergences).</figcaption>
+</figure>
+
+<h2>6. Formal Correctness, Dual-Plugin ABI &amp; Code Coverage</h2>
+<ul>
+  <li><strong>TLA+ Model Checking (TLC):</strong> 195,874 states generated (31,426 distinct, depth 20) in 2 s with <strong>0 invariant violations</strong> across <code>TypeOK</code>, <code>SnapshotIsolationInv</code>, <code>NoUseAfterFreeInv</code>, <code>NoLostWalFramesInv</code>, and <code>NoSplitBrainDurabilityInv</code>.</li>
+  <li><strong>Differential Oracle Fuzzing:</strong> 200 randomized SPJGA queries matched 200/200 across Stock SQLite, DataFusion Substrait, and DuckDB with <strong>0 silent divergences</strong>.</li>
+  <li><strong>Dual-Plugin C-ABI &amp; LLVM Coverage:</strong> Live <code>dlopen</code> swap verified across both <code>libltap_duckdb.dylib</code> and <code>libltap_datafusion.dylib</code> (<strong>10,325 passing assertions</strong>). AppleClang <code>llvm-cov</code> measured <strong>87.23%</strong> total line coverage (94.66% storage, 93.48% router, 91.30% storage headers, 90.62% allocator).</li>
+</ul>
+
+<p style="font-size:0.85rem;color:#64748B;margin-top:2rem;">Companion provenance: <code>paper/claims.json</code>, <code>paper/manifest.json</code>, <code>paper/main.tex</code>, <code>paper/main.pdf</code>.</p>
+</body>
+</html>

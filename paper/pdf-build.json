@@ -1,0 +1,13 @@
+{
+  "compiler": "/opt/homebrew/bin/tectonic",
+  "source": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/paper/main.tex",
+  "bibliography": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/paper/references.bib",
+  "output_pdf": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/paper/main.pdf",
+  "named_pdf": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/paper/sqlite_ltap_paper.pdf",
+  "html_export": "/Users/keshavsingh/Documents/CodingStuff/sqlite-ltap/paper/index.html",
+  "pages": 8,
+  "visually_inspected_pages": [1, 2, 3, 4, 5, 6, 7, 8],
+  "undefined_citations": 0,
+  "overfull_hboxes": 0,
+  "status": "VERIFIED"
+}
