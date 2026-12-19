@@ -1,6 +1,6 @@
-# AGENTS.md — KairnDB Contributor & Agent Guide
+# AGENTS.md — KairnSDB Contributor & Agent Guide
 
-Welcome to **KairnDB** — a decoupled, zero-ETL embedded HTAP architecture that keeps SQLite's SQL layer and WAL OLTP engine untouched while bridging analytical queries to swappable CPU, GPU, and NPU backends over a pure C-ABI (`OlapEngineVTable` + Substrait + Arrow C Data Interface).
+Welcome to **KairnSDB** — a decoupled, zero-ETL embedded HTAP architecture that keeps SQLite's SQL layer and WAL OLTP engine untouched while bridging analytical queries to swappable CPU, GPU, and NPU backends over a pure C-ABI (`OlapEngineVTable` + Substrait + Arrow C Data Interface).
 
 This guide is for both **human contributors** and **coding agents**. Each subsystem directory has a focused local `AGENTS.md` with module-specific recipes and invariants:
 
@@ -18,13 +18,13 @@ This guide is for both **human contributors** and **coding agents**. Each subsys
 ## Quick Start for Contributors
 
 ```bash
-make build           # Build C++20 core + DuckDB + Metal/SIMD + KairnDB-Micro
-make test            # Run C++ unit/dual-plugin suite + KairnDB-Micro differential oracle
+make build           # Build C++20 core + DuckDB + Metal/SIMD + KairnSDB-Micro
+make test            # Run C++ unit/dual-plugin suite + KairnSDB-Micro differential oracle
 make datafusion-lite # Build size-optimized Rust DataFusion Substrait C-ABI plugin
 make fuzz            # Run grammar-based SQLite SQL fuzzer + TLP/NoREC oracles
 make test-sf1        # Run full 22-query TPC-H SF=1 parity test
 make coverage        # Generate llvm-cov line/function coverage reports
-make paper           # Recompile paper/main.pdf and paper/kairndb_paper.pdf
+make paper           # Recompile paper/main.pdf and paper/kairnsdb_paper.pdf
 ```
 
 ## Architecture Boundaries (Strict Two-Plane Separation)

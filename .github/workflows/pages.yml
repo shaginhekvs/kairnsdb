@@ -1,4 +1,4 @@
-name: Deploy KairnDB Docs to GitHub Pages
+name: Deploy KairnSDB Docs to GitHub Pages
 
 on:
   push:

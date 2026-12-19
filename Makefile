@@ -36,7 +36,7 @@ bench: build
 	./build/bench_native_hardware bench/hardware_results.json
 
 paper:
-	cd paper && tectonic --keep-logs main.tex && cp main.pdf kairndb_paper.pdf
+	cd paper && tectonic --keep-logs main.tex && cp main.pdf kairnsdb_paper.pdf
 
 clean:
 	rm -rf build build-cov build-asan

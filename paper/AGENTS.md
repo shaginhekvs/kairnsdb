@@ -1,7 +1,7 @@
 # paper/ — Research Manuscript & Evidence Provenance
 
 ## Structure
-- `main.tex` & `references.bib`: Two-column LaTeX manuscript (compiled via `tectonic` to `main.pdf` and `kairndb_paper.pdf`).
+- `main.tex` & `references.bib`: Two-column LaTeX manuscript (compiled via `tectonic` to `main.pdf` and `kairnsdb_paper.pdf`).
 - `index.html`: Offline HTML export kept numerically synchronized with `main.pdf`.
 - `scripts/generate_arch_fig.py`: Generates zero-crossing orthogonal Figure 1 (`figures/fig_architecture.pdf/.png`).
 - `scripts/generate_figures.py`: Generates empirical Figures 2–5 directly from verified JSON outputs in `bench/` and updates `manifest.json`.

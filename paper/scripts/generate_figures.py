@@ -97,8 +97,8 @@ def make_fig_olap(bakeoff):
     df_vals = [bakeoff[q]["df_sub"] for q in qids]
 
     ax2.bar(x - w, sq_vals, w, label="Stock SQLite WAL", color=C_SQLITE)
-    ax2.bar(x, dd_vals, w, label="KairnDB (DuckDB)", color=C_DUCK)
-    ax2.bar(x + w, df_vals, w, label="KairnDB (DataFusion Substrait)", color=C_LTAP)
+    ax2.bar(x, dd_vals, w, label="KairnSDB (DuckDB)", color=C_DUCK)
+    ax2.bar(x + w, df_vals, w, label="KairnSDB (DataFusion Substrait)", color=C_LTAP)
     ax2.set_yscale("log")
     ax2.set_xticks(x)
     ax2.set_xticklabels(qids)
@@ -129,7 +129,7 @@ def make_fig_htap(full_bench):
     sq_tps = [pure["oltp_tps"] / 1000.0] + [sq_map[s]["oltp_tps"] / 1000.0 for s in streams]
     lt_tps = [pure["oltp_tps"] / 1000.0] + [lt_map[s]["oltp_tps"] / 1000.0 for s in streams]
     ax1.plot(xs, sq_tps, "o-", color=C_SQLITE, lw=2.0, label="Stock SQLite WAL")
-    ax1.plot(xs, lt_tps, "s-", color=C_LTAP, lw=2.0, label="KairnDB (Decoupled)")
+    ax1.plot(xs, lt_tps, "s-", color=C_LTAP, lw=2.0, label="KairnSDB (Decoupled)")
     ax1.set_xticks(xs)
     ax1.set_xlabel("Concurrent OLAP Streams")
     ax1.set_ylabel("OLTP Throughput (k txns/s)")
@@ -141,7 +141,7 @@ def make_fig_htap(full_bench):
     sq_wal = [pure["peak_wal_kb"] / 1024.0] + [sq_map[s]["peak_wal_kb"] / 1024.0 for s in streams]
     lt_wal = [pure["peak_wal_kb"] / 1024.0] + [lt_map[s]["peak_wal_kb"] / 1024.0 for s in streams]
     ax2.plot(xs, sq_wal, "o-", color=C_SQLITE, lw=2.0, label="Stock SQLite WAL")
-    ax2.plot(xs, lt_wal, "s-", color=C_LTAP, lw=2.0, label="KairnDB (Decoupled)")
+    ax2.plot(xs, lt_wal, "s-", color=C_LTAP, lw=2.0, label="KairnSDB (Decoupled)")
     ax2.set_xticks(xs)
     ax2.set_xlabel("Concurrent OLAP Streams")
     ax2.set_ylabel("Peak -wal Size (MB)")
@@ -250,16 +250,16 @@ def make_fig_pareto(pareto):
     # Include unstripped DataFusion (74.58 MB) to show the hill-climb trajectory!
     df_t = tiers[1]
     pts = [
-        ("KairnDB-Micro\n(87 KB, 44 MB RSS)", tiers[0]["binary_mb"], tiers[0]["olap_geomean_speedup"], tiers[0]["peak_rss_mb"], C_DUCK, (10, -6)),
+        ("KairnSDB-Micro\n(87 KB, 44 MB RSS)", tiers[0]["binary_mb"], tiers[0]["olap_geomean_speedup"], tiers[0]["peak_rss_mb"], C_DUCK, (10, -6)),
         ("DataFusion-Lite\n(13.5 MB, 34/34 SQL)", df_t["binary_mb"], df_t["olap_geomean_speedup"], df_t["peak_rss_mb"], C_LTAP, (-92, -30)),
-        ("KairnDB-Hybrid\n(87 KB base + lazy 13.5 MB)", tiers[3]["binary_mb"], tiers[3]["olap_geomean_speedup"], tiers[3]["peak_rss_mb"], C_METAL, (10, -10)),
+        ("KairnSDB-Hybrid\n(87 KB base + lazy 13.5 MB)", tiers[3]["binary_mb"], tiers[3]["olap_geomean_speedup"], tiers[3]["peak_rss_mb"], C_METAL, (10, -10)),
         ("DuckDB 2.0\n(55.7 MB, dominated)", tiers[2]["binary_mb"], tiers[2]["olap_geomean_speedup"], tiers[2]["peak_rss_mb"], C_SCAN, (-38, -36)),
         ("DataFusion Default\n(74.6 MB)", df_t["unstripped_release_mb"], df_t["olap_geomean_speedup"], df_t["peak_rss_mb"], C_GRAY, (10, 12)),
     ]
     for label, b_mb, sp, rss, col, offset in pts:
         ax1.scatter([b_mb], [sp], s=rss * 1.1, color=col, alpha=0.82, edgecolors="#0F172A", linewidth=0.9, zorder=4)
         ax1.annotate(label, xy=(b_mb, sp), xytext=offset, textcoords="offset points",
-                     fontsize=7.5, color="#0F172A", fontweight="bold" if "KairnDB" in label or "Lite" in label else "normal")
+                     fontsize=7.5, color="#0F172A", fontweight="bold" if "KairnSDB" in label or "Lite" in label else "normal")
 
     # Draw hill-climb arrow from DataFusion Default -> DataFusion-Lite
     ax1.annotate("", xy=(df_t["binary_mb"] * 1.35, df_t["olap_geomean_speedup"]),
@@ -276,7 +276,7 @@ def make_fig_pareto(pareto):
     ax1.grid(True, ls=":", alpha=0.5)
 
     # Panel B: Cold-Start Init Latency (ms) across Tiers
-    names = ["KairnDB-Micro\n(87 KB)", "KairnDB-Hybrid\n(87 KB base)", "DataFusion-Lite\n(13.5 MB)", "DuckDB 2.0\n(55.7 MB)"]
+    names = ["KairnSDB-Micro\n(87 KB)", "KairnSDB-Hybrid\n(87 KB base)", "DataFusion-Lite\n(13.5 MB)", "DuckDB 2.0\n(55.7 MB)"]
     colds = [tiers[0]["cold_start_ms"], tiers[3]["cold_start_ms"], tiers[1]["cold_start_ms"], tiers[2]["cold_start_ms"]]
     cols = [C_DUCK, C_METAL, C_LTAP, C_SCAN]
     y = np.arange(len(names))
@@ -318,7 +318,7 @@ def main():
         ]
     }
     (ROOT / "paper/manifest.json").write_text(json.dumps(manifest, indent=2))
-    print("Generated all 4 empirical PDF/PNG figures (relabeled to KairnDB) and updated paper/manifest.json")
+    print("Generated all 4 empirical PDF/PNG figures (relabeled to KairnSDB) and updated paper/manifest.json")
 
 
 if __name__ == "__main__":

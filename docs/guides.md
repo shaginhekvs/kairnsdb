@@ -1,12 +1,12 @@
 # Practical Guides
 
-Step-by-step recipes for deploying KairnDB across desktop, data-engineering, GPU-profiling, and edge/embedded workloads.
+Step-by-step recipes for deploying KairnSDB across desktop, data-engineering, GPU-profiling, and edge/embedded workloads.
 
 ---
 
 ## Guide 1: Swapping Analytical Backends at Runtime
 
-KairnDB's `OlapEngineVTable` C-ABI decouples your application from any single query engine. Swap between Rust DataFusion, C++ DuckDB, `KairnDB-Micro`, or a custom GPU/NPU plugin with a single `load_plugin()` call—zero recompilation and zero SQL changes:
+KairnSDB's `OlapEngineVTable` C-ABI decouples your application from any single query engine. Swap between Rust DataFusion, C++ DuckDB, `KairnSDB-Micro`, or a custom GPU/NPU plugin with a single `load_plugin()` call—zero recompilation and zero SQL changes:
 
 ```cpp
 // Use Rust DataFusion (100% native Substrait coverage, 13.5 MB stripped)
@@ -15,7 +15,7 @@ conn.load_plugin("plugins/datafusion/target/release-lite/libltap_datafusion.dyli
 // Or swap to DuckDB 2.0 Zero-Copy Arrow Replacement Scan (kairn_arrow_scan)
 conn.load_plugin("build/libltap_duckdb.dylib", "{}", err);
 
-// Or swap to KairnDB-Micro (87 KB, 0.44 ms cold-start, zero external deps)
+// Or swap to KairnSDB-Micro (87 KB, 0.44 ms cold-start, zero external deps)
 conn.load_plugin("build/libkairn_micro.dylib", "{}", err);
 ```
 
@@ -25,7 +25,7 @@ Any query using an unsupported construct automatically **fails closed** to Stock
 
 ## Guide 2: Accelerating NVIDIA Nsight Systems (`nsys`) GPU Traces
 
-`nsys export --type=sqlite` writes millions of `CUPTI_ACTIVITY_KIND_KERNEL`, `CUPTI_ACTIVITY_KIND_MEMCPY`, and `NVTX_EVENTS` rows into a standard SQLite file. Running `nsys stats` directly in SQLite takes 6–7+ seconds on 5M kernels; KairnDB accelerates the exact same SQL **83×–301×** without changing schemas or queries.
+`nsys export --type=sqlite` writes millions of `CUPTI_ACTIVITY_KIND_KERNEL`, `CUPTI_ACTIVITY_KIND_MEMCPY`, and `NVTX_EVENTS` rows into a standard SQLite file. Running `nsys stats` directly in SQLite takes 6–7+ seconds on 5M kernels; KairnSDB accelerates the exact same SQL **83×–301×** without changing schemas or queries.
 
 Reproduce our 5M-kernel synthetic `nsys` trace benchmark:
 
@@ -37,9 +37,9 @@ Results are written to `bench/nsys_trace_results.json` with exact row-for-row ve
 
 ---
 
-## Guide 3: Deploying `KairnDB-Micro` on Raspberry Pi (64-Bit ARMv8)
+## Guide 3: Deploying `KairnSDB-Micro` on Raspberry Pi (64-Bit ARMv8)
 
-On edge Linux devices with tight RAM and flash budgets (≤512 MB RAM), cross-compile the core library and the **87 KB** `KairnDB-Micro` SIMD plugin using our included toolchain:
+On edge Linux devices with tight RAM and flash budgets (≤512 MB RAM), cross-compile the core library and the **87 KB** `KairnSDB-Micro` SIMD plugin using our included toolchain:
 
 ```bash
 cmake -B build-rpi -G Ninja \
@@ -48,7 +48,7 @@ cmake -B build-rpi -G Ninja \
 cmake --build build-rpi --target sqlite_ltap kairn_micro
 ```
 
-For `KairnDB-Hybrid` mode, ship `libkairn_micro.so` compiled-in (44.2 MB peak RSS, 0.44 ms init) and place `libltap_datafusion.so` (13.5 MB) alongside it for lazy `dlopen` only on complex multi-way joins or window queries.
+For `KairnSDB-Hybrid` mode, ship `libkairn_micro.so` compiled-in (44.2 MB peak RSS, 0.44 ms init) and place `libltap_datafusion.so` (13.5 MB) alongside it for lazy `dlopen` only on complex multi-way joins or window queries.
 
 ---
 
@@ -60,7 +60,7 @@ Measure mixed TPC-C OLTP (`New-Order`, `Payment`, `Order-Status`) running concur
 bench/engine-bakeoff/.venv/bin/python bench/bench_ch_benchmark.py
 ```
 
-Watch Stock SQLite WAL bloat to >1 GB at 2 streams while KairnDB holds the WAL flat at ~480 KB and sustains **15.0×** higher OLTP throughput at 8 streams.
+Watch Stock SQLite WAL bloat to >1 GB at 2 streams while KairnSDB holds the WAL flat at ~480 KB and sustains **15.0×** higher OLTP throughput at 8 streams.
 
 ---
 

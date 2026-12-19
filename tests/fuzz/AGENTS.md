@@ -1,7 +1,7 @@
 # tests/fuzz/ — Grammar-Based SQLite SQL Fuzzer & Differential Oracles
 
 ## Purpose
-Continuously stress-tests KairnDB's router, semantic lowering (`rewrite_sqlite_semantics`), and Plane 2 backends against Stock SQLite WAL across randomized SQLite SQL queries plus SQLancer TLP (Ternary Logic Partitioning) and NoREC (Non-Optimizing Reference Engine Construction) oracles.
+Continuously stress-tests KairnSDB's router, semantic lowering (`rewrite_sqlite_semantics`), and Plane 2 backends against Stock SQLite WAL across randomized SQLite SQL queries plus SQLancer TLP (Ternary Logic Partitioning) and NoREC (Non-Optimizing Reference Engine Construction) oracles.
 
 ## How to Run
 ```bash

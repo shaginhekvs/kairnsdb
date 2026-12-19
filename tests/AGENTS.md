@@ -13,7 +13,7 @@
 
 ## Commands
 ```bash
-make test      # Core C++ suite + KairnDB-Micro 200-query oracle
+make test      # Core C++ suite + KairnSDB-Micro 200-query oracle
 make test-sf1  # 22-query TPC-H SF=1 parity check
 make fuzz      # Grammar fuzzer + SQLancer TLP/NoREC
 make coverage  # llvm-cov line/function coverage reports
