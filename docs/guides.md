@@ -25,15 +25,9 @@ Any query using an unsupported construct automatically **fails closed** to Stock
 
 ## Guide 2: Accelerating NVIDIA Nsight Systems (`nsys`) GPU Traces
 
-`nsys export --type=sqlite` writes millions of `CUPTI_ACTIVITY_KIND_KERNEL`, `CUPTI_ACTIVITY_KIND_MEMCPY`, and `NVTX_EVENTS` rows into a standard SQLite file. Running `nsys stats` directly in SQLite takes 6–7+ seconds on 5M kernels; KairnsDB accelerates the exact same SQL **83×–301×** without changing schemas or queries.
+`nsys export --type=sqlite profile.nsys-rep` creates a SQLite file that you can query from Python. On a public H100 export with 234,238 kernel events, the six-column kernel summary took **240.8 ms** with stock SQLite and **16.9 ms** with KairnsDB and DuckDB after opening the database. Both returned the same 112 rows. Opening and mirroring the export took **5.77 s** with DuckDB.
 
-Reproduce our 5M-kernel synthetic `nsys` trace benchmark:
-
-```bash
-bench/engine-bakeoff/.venv/bin/python bench/bench_nsys_trace.py
-```
-
-Results are written to `bench/nsys_trace_results.json` with exact row-for-row verification against indexed Stock SQLite.
+The [Python quickstart](python_existing_sqlite.md#5-summarizing-an-nvidia-nsight-systems-export) shows the query. The [downstream benchmarks](downstream_benchmarks.md) include a reproduction command, the DataFusion identifier fix for this query, and the separate five-million-event synthetic replay.
 
 ---
 

@@ -13,7 +13,9 @@
   <a href="paper/kairnsdb_paper.pdf">Research Paper (PDF)</a>
 </p>
 
-KairnsDB accelerates analytical queries (OLAP) directly behind SQLite's standard SQL C-API while keeping SQLite's B-tree/WAL transactional engine (OLTP) untouched. By decoupling analytical reads from SQLite WAL read-marks across a strict two-plane architecture, KairnsDB connects SQLite to any compatible CPU, GPU, or NPU backend—delivering **24.8×–47.0× geometric-mean OLAP speedup** across TPC-H (SF=0.25 & SF=1) and CH-benCHmark, **83.1×–108.6×** on 5M-kernel synthetic NVIDIA `nsys` GPU traces, **15.0× higher TPC-C OLTP throughput** under 8-stream CH-benCHmark HTAP, and an **87 KB stripped** Raspberry Pi-friendly micro-engine (**KairnsDB-Micro** / **KairnsDB-Hybrid**).
+KairnsDB accelerates analytical queries (OLAP) directly behind SQLite's standard SQL C-API while keeping SQLite's B-tree/WAL transactional engine (OLTP) untouched. By decoupling analytical reads from SQLite WAL read-marks across a strict two-plane architecture, KairnsDB connects SQLite to any compatible CPU, GPU, or NPU backend, delivering **24.8×–47.0× geometric-mean OLAP speedup** across TPC-H (SF=0.25 & SF=1) and CH-benCHmark, **15.0× higher TPC-C OLTP throughput** under 8-stream CH-benCHmark HTAP, and an **87 KB stripped** Raspberry Pi-friendly micro-engine (**KairnsDB-Micro** / **KairnsDB-Hybrid**).
+
+Through the public Python API, KairnsDB with DuckDB ran a kernel summary on a real Nsight Systems SQLite export in **16.9 ms versus 240.8 ms** for stock SQLite. All 112 result rows matched. Opening the export and building the columnar snapshot took **5.77 s**. [Downstream benchmarks, including Datasette, Dogsheep, and Recorder](docs/downstream_benchmarks.md)
 
 > **Why "KairnsDB"?** A *cairn* is a stacked stone trail marker built rock-by-rock—evoking both KairnsDB's layered, immutable columnar segments (L0 Arrow deltas compacted into BitPacked L1 segments) and its role as a lightweight, durable wayfinder routing SQL queries cleanly between SQLite's OLTP engine and swappable analytical or accelerator backends.
 

@@ -340,8 +340,8 @@
         <div class="kpi-lbl"><strong>219 &rarr; 3,298 TPS</strong> &amp; WAL <strong>135.4 MB &rarr; 482.8 KB</strong> under 8-stream CH-benCHmark HTAP</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-val">301.7&times;</div>
-        <div class="kpi-lbl"><strong>6,101.3 ms &rarr; 20.22 ms</strong> on 5M-kernel NVIDIA <code>nsys</code> <code>cuda_gpu_kern_sum</code></div>
+        <div class="kpi-val">14.2&times;</div>
+        <div class="kpi-lbl"><strong>240.8 ms &rarr; 16.9 ms</strong> on a real NVIDIA Nsight Systems export with DuckDB after a 5.77 s load</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-val">87 KB</div>
@@ -446,6 +446,7 @@
         <img id="fig-img" src="assets/fig_architecture.png" alt="KairnsDB Architecture">
       </div>
       <p class="gallery-cap" id="fig-cap"></p>
+      <p class="gallery-cap"><a href="#docs" onclick="loadDoc('downstream_benchmarks', document.querySelector('[data-doc=downstream_benchmarks]'))">Downstream Python benchmark results and reproduction steps</a></p>
     </div>
   </section>
 
@@ -465,6 +466,7 @@
           <button class="doc-btn" data-doc="getting_started" onclick="loadDoc('getting_started', this)">C++20 Getting Started</button>
           <button class="doc-btn" data-doc="guides" onclick="loadDoc('guides', this)">Practical Guides</button>
           <button class="doc-btn" data-doc="README" onclick="loadDoc('README', this)">Overview &amp; Highlights</button>
+          <button class="doc-btn" data-doc="downstream_benchmarks" onclick="loadDoc('downstream_benchmarks', this)">Downstream Benchmarks</button>
           <div class="docs-nav-title" style="margin-top: 1rem;">Deep Dives</div>
           <button class="doc-btn" data-doc="architecture" onclick="loadDoc('architecture', this)">Two-Plane Architecture</button>
           <button class="doc-btn" data-doc="gpu_execution" onclick="loadDoc('gpu_execution', this)">GPU, SIMD &amp; Accelerators</button>
@@ -496,7 +498,7 @@ import kairnsdb as sqlite3
 
 conn = sqlite3.connect("my_existing_app.db")  # Untouched .db file!
 
-# Analytical SQL runs 25x-300x faster on Plane 2 (0 WAL read-marks!)
+# Eligible analytical SQL can run on the columnar backend
 rows = conn.execute("""
     SELECT category, COUNT(*), SUM(amount)
     FROM orders
@@ -519,16 +521,18 @@ conn.load_plugin("./build/libltap_duckdb.dylib", "{}", err);
 auto st = conn.prepare(
   "SELECT cat, SUM(price * qty) FROM items GROUP BY cat ORDER BY 2 DESC");`,
 
-`# Accelerate 5M-kernel NVIDIA Nsight Systems (nsys) SQLite traces
+`# Summarize a copy of an NVIDIA Nsight Systems SQLite export
 # Exported via: nsys export --type=sqlite profile.nsys-rep
 with kairnsdb.connect("profile.sqlite", backend="duckdb") as conn:
     rows = conn.execute("""
-        SELECT s.value, COUNT(*), SUM(k.end - k.start) / 1e6 AS ms
+        SELECT s.value AS kernel_name, COUNT(*) AS instances,
+               SUM(k.end - k.start) AS total_ns, AVG(k.end - k.start) AS avg_ns,
+               MIN(k.end - k.start) AS min_ns, MAX(k.end - k.start) AS max_ns
         FROM CUPTI_ACTIVITY_KIND_KERNEL k
-        JOIN StringIds s ON k.shortName = s.id
-        GROUP BY s.value ORDER BY ms DESC LIMIT 15
-    """)
-# Verified: 6,101.3 ms (indexed SQLite) -> 20.22 ms (301.7x speedup!)`,
+        JOIN StringIds s ON k."demangledName" = s.id
+        GROUP BY s.value ORDER BY total_ns DESC
+    """).fetchall()
+# Real H100 export with quoted identifier: 252.1 ms (SQLite) to 18.4 ms (DuckDB).`,
 
 `# Cross-compile 87 KB KairnsDB-Micro for 64-bit Raspberry Pi OS (aarch64)
 cmake -B build-rpi -G Ninja \\
@@ -547,7 +551,7 @@ const SNIPPETS_HTML = [
 
 conn = sqlite3.<span class="fn">connect</span>(<span class="str">"my_existing_app.db"</span>)  <span class="cmt"># Untouched .db file!</span>
 
-<span class="cmt"># Analytical SQL runs 25x-300x faster on Plane 2 (0 WAL read-marks!)</span>
+<span class="cmt"># Eligible analytical SQL can run on the columnar backend</span>
 rows = conn.<span class="fn">execute</span>(<span class="str">"""
     SELECT category, COUNT(*), SUM(amount)
     FROM orders
@@ -570,16 +574,18 @@ conn.<span class="fn">load_plugin</span>(<span class="str">"./build/libltap_duck
 <span class="kw">auto</span> st = conn.<span class="fn">prepare</span>(
   <span class="str">"SELECT cat, SUM(price * qty) FROM items GROUP BY cat ORDER BY 2 DESC"</span>);`,
 
-`<span class="cmt"># Accelerate 5M-kernel NVIDIA Nsight Systems (nsys) SQLite traces</span>
+`<span class="cmt"># Summarize a copy of an NVIDIA Nsight Systems SQLite export</span>
 <span class="cmt"># Exported via: nsys export --type=sqlite profile.nsys-rep</span>
 <span class="kw">with</span> kairnsdb.<span class="fn">connect</span>(<span class="str">"profile.sqlite"</span>, backend=<span class="str">"duckdb"</span>) <span class="kw">as</span> conn:
     rows = conn.<span class="fn">execute</span>(<span class="str">"""
-        SELECT s.value, COUNT(*), SUM(k.end - k.start) / 1e6 AS ms
+        SELECT s.value AS kernel_name, COUNT(*) AS instances,
+               SUM(k.end - k.start) AS total_ns, AVG(k.end - k.start) AS avg_ns,
+               MIN(k.end - k.start) AS min_ns, MAX(k.end - k.start) AS max_ns
         FROM CUPTI_ACTIVITY_KIND_KERNEL k
-        JOIN StringIds s ON k.shortName = s.id
-        GROUP BY s.value ORDER BY ms DESC LIMIT 15
-    """</span>)
-<span class="cmt"># Verified: 6,101.3 ms (indexed SQLite) -> 20.22 ms (301.7x speedup!)</span>`,
+        JOIN StringIds s ON k."demangledName" = s.id
+        GROUP BY s.value ORDER BY total_ns DESC
+    """</span>).<span class="fn">fetchall</span>()
+<span class="cmt"># Real H100 export with quoted identifier: 252.1 ms (SQLite) to 18.4 ms (DuckDB).</span>`,
 
 `<span class="cmt"># Cross-compile 87 KB KairnsDB-Micro for 64-bit Raspberry Pi OS (aarch64)</span>
 cmake -B build-rpi -G Ninja \\

@@ -83,26 +83,26 @@ KairnsDB is **fail-closed by design**:
 - **SQLite-specific syntax (`RECURSIVE` CTEs, `TOTAL()`, `GLOB`, small tables)**: Automatically falls back to Stock SQLite with **0 silent divergences**.
 - **Existing SQLite tools & readers**: Because KairnsDB never alters the `.db` file format, any existing `sqlite3` CLI, ORM, or third-party tool continues reading the exact same file normally.
 
-## 5. Accelerating Real-World Existing SQLite Files (e.g., NVIDIA `nsys` Traces)
+## 5. Summarizing an NVIDIA Nsight Systems Export
 
 ```python
-# Exported via: nsys export --type=sqlite profile.nsys-rep
+# Run on a copy of the file produced by nsys export --type=sqlite profile.nsys-rep.
 with kairnsdb.connect("profile.sqlite", backend="duckdb") as conn:
-    # Run the exact official `nsys stats` cuda_gpu_kern_sum query:
-    # Indexed SQLite: 6,101.3 ms -> KairnsDB-DataFusion: 40.98 ms (148.9x) -> KairnsDB-DuckDB: 20.22 ms (301.7x)!
     rows = conn.execute("""
         SELECT s.value AS kernel_name,
                COUNT(*) AS instances,
-               SUM(k.end - k.start) / 1e6 AS total_ms
+               SUM(k.end - k.start) AS total_ns,
+               AVG(k.end - k.start) AS avg_ns,
+               MIN(k.end - k.start) AS min_ns,
+               MAX(k.end - k.start) AS max_ns
         FROM CUPTI_ACTIVITY_KIND_KERNEL k
-        JOIN StringIds s ON k.shortName = s.id
+        JOIN StringIds s ON k."demangledName" = s.id
         GROUP BY s.value
-        ORDER BY total_ms DESC
-        LIMIT 15
-    """)
-    for name, count, ms in rows:
-        print(f"{ms:8.2f} ms | {count:7d}x | {name}")
+        ORDER BY total_ns DESC
+    """).fetchall()
 ```
+
+This query computes six columns of the NVIDIA report. Quoting `"demangledName"` lets DataFusion resolve the mixed-case identifier. See [downstream benchmarks](downstream_benchmarks.md) for startup cost, repeated-query timings, and result parity.
 
 ## 6. Moving to Native C++20 (`LtapConnection`)
 
