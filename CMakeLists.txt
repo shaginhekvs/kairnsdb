@@ -87,3 +87,9 @@ add_executable(bench_duckdb_zerocopy
   bench/bench_duckdb_zerocopy.cpp
 )
 target_link_libraries(bench_duckdb_zerocopy PRIVATE sqlite_ltap)
+
+# Native C++20/Rust nycflights13 route report benchmark
+add_executable(bench_nycflights13_native
+  bench/bench_nycflights13_native.cpp
+)
+target_link_libraries(bench_nycflights13_native PRIVATE sqlite_ltap)

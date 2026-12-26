@@ -411,6 +411,118 @@ void test_metal_uma_zero_copy_vs_neon_simd() {
   CHECK(pool.used_bytes() == 0);
 }
 
+void test_route_report_count_distinct_and_null_parity(const std::string& build_dir) {
+  std::string db_path = "/tmp/test_ltap_route_report.db";
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+
+  sqlite3* raw = nullptr;
+  CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+  CHECK(sqlite3_exec(raw, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr) == SQLITE_OK);
+  CHECK(sqlite3_exec(raw,
+                     "CREATE TABLE flights_test ("
+                     "origin TEXT, dest TEXT, tailnum TEXT, arr_delay REAL);",
+                     nullptr, nullptr, nullptr) == SQLITE_OK);
+  CHECK(sqlite3_exec(raw, "BEGIN;", nullptr, nullptr, nullptr) == SQLITE_OK);
+  sqlite3_stmt* ins = nullptr;
+  CHECK(sqlite3_prepare_v2(raw, "INSERT INTO flights_test VALUES (?, ?, ?, ?);", -1, &ins, nullptr) == SQLITE_OK);
+  const char* origins[] = {"JFK", "LGA", "EWR"};
+  const char* dests[] = {"LAX", "SFO", "ORD", "MIA"};
+  for (int i = 0; i < 6000; ++i) {
+    sqlite3_reset(ins);
+    sqlite3_bind_text(ins, 1, origins[i % 3], -1, SQLITE_STATIC);
+    sqlite3_bind_text(ins, 2, dests[(i / 3) % 4], -1, SQLITE_STATIC);
+    if (i % 17 == 0) {
+      sqlite3_bind_null(ins, 3);  // Missing tailnum -> must be excluded from COUNT(DISTINCT tailnum)
+    } else {
+      std::string tail = "N" + std::to_string(100 + (i % 53));
+      sqlite3_bind_text(ins, 3, tail.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    if (i % 11 == 0) {
+      sqlite3_bind_null(ins, 4);  // Missing arr_delay -> must NOT be turned into 0!
+    } else {
+      double delay = static_cast<double>((i % 40) - 10);  // [-10, 29]
+      sqlite3_bind_double(ins, 4, delay);
+    }
+    CHECK(sqlite3_step(ins) == SQLITE_DONE);
+  }
+  sqlite3_finalize(ins);
+  CHECK(sqlite3_exec(raw, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK);
+
+  const std::string q =
+      "SELECT origin, dest, count(*) AS scheduled, count(arr_delay) AS observed, "
+      "count(DISTINCT tailnum) AS aircraft, "
+      "sum(CASE WHEN arr_delay >= 15 THEN 1 ELSE 0 END) AS late "
+      "FROM flights_test GROUP BY origin, dest ORDER BY scheduled DESC, origin, dest;";
+
+  using Row = std::tuple<std::string, std::string, int64_t, int64_t, int64_t, int64_t>;
+  std::vector<Row> expected;
+  sqlite3_stmt* rst = nullptr;
+  CHECK(sqlite3_prepare_v2(raw, q.c_str(), -1, &rst, nullptr) == SQLITE_OK);
+  while (sqlite3_step(rst) == SQLITE_ROW) {
+    expected.emplace_back(
+        reinterpret_cast<const char*>(sqlite3_column_text(rst, 0)),
+        reinterpret_cast<const char*>(sqlite3_column_text(rst, 1)),
+        sqlite3_column_int64(rst, 2),
+        sqlite3_column_int64(rst, 3),
+        sqlite3_column_int64(rst, 4),
+        sqlite3_column_int64(rst, 5));
+  }
+  sqlite3_finalize(rst);
+  sqlite3_close(raw);
+  CHECK(expected.size() == 12);
+  // Ensure observed < scheduled (NULLs not converted to 0)
+  CHECK(std::get<3>(expected[0]) < std::get<2>(expected[0]));
+
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig rcfg;
+  rcfg.min_rows_for_olap = 1000;
+  {
+    LtapConnection sync_conn(db_path, store, rcfg);
+    CHECK(sync_conn.open() == SQLITE_OK);
+    CHECK(sync_conn.sync_existing_tables() == SQLITE_OK);
+  }
+
+  std::vector<std::string> plugins = {
+      build_dir + "/libkairn_micro.dylib",
+      build_dir + "/libltap_duckdb.dylib",
+  };
+  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/plugins/datafusion/target/release/libltap_datafusion.dylib";
+  if (std::filesystem::exists(df_plugin)) plugins.push_back(df_plugin);
+
+  for (const auto& ppath : plugins) {
+    LtapConnection conn(db_path, store, rcfg);
+    CHECK(conn.open() == SQLITE_OK);
+    std::string err;
+    CHECK(conn.load_plugin(ppath, "{}", err));
+    auto st = conn.prepare(q);
+    CHECK(st->prepare() == SQLITE_OK);
+    CHECK(st->routed_to_olap());
+    std::vector<Row> got;
+    while (st->step() == SQLITE_ROW) {
+      CHECK(st->column_type(0) == SQLITE_TEXT);
+      CHECK(st->column_type(1) == SQLITE_TEXT);
+      CHECK(st->column_type(2) == SQLITE_INTEGER);
+      CHECK(st->column_type(3) == SQLITE_INTEGER);
+      CHECK(st->column_type(4) == SQLITE_INTEGER);
+      CHECK(st->column_type(5) == SQLITE_INTEGER);
+      got.emplace_back(
+          reinterpret_cast<const char*>(st->column_text(0)),
+          reinterpret_cast<const char*>(st->column_text(1)),
+          st->column_int64(2),
+          st->column_int64(3),
+          st->column_int64(4),
+          st->column_int64(5));
+    }
+    CHECK(got == expected);
+  }
+
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_memory_pool_and_bump_arena();
@@ -424,6 +536,7 @@ int main(int argc, char** argv) {
   if (std::filesystem::exists(df_plugin)) {
     test_end_to_end_plugin_swap(df_plugin, "datafusion");
   }
+  test_route_report_count_distinct_and_null_parity(build_dir);
   test_metal_uma_zero_copy_vs_neon_simd();
   std::cout << "ALL TESTS PASSED (" << g_pass << " assertions)\n";
   return 0;

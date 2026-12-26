@@ -1,12 +1,15 @@
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{RecordBatch, RecordBatchReader};
-use arrow::datatypes::SchemaRef;
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchIterator;
 use datafusion::datasource::MemTable;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion_substrait::logical_plan::consumer::from_substrait_plan;
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
@@ -71,8 +74,141 @@ pub struct OlapEngineVTable {
     pub destroy_engine: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+struct SnapshotCache {
+    provider_ctx: usize,
+    snapshot_lsn: u64,
+    ctx: SessionContext,
+    registered: HashSet<String>,
+    plans: HashMap<String, LogicalPlan>,
+}
+
 struct DataFusionEngine {
     rt: Runtime,
+    cache: Mutex<Option<SnapshotCache>>,
+}
+
+/// Convert Utf8/LargeUtf8 columns to Utf8View (StringView) for inline <=12-byte SIMD string ops.
+fn upgrade_to_string_view(
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> (SchemaRef, Vec<RecordBatch>) {
+    let has_utf8 = schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8));
+    if !has_utf8 {
+        return (schema, batches);
+    }
+    let new_fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            if matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+                Arc::new(Field::new(f.name(), DataType::Utf8View, f.is_nullable()))
+            } else {
+                f.clone()
+            }
+        })
+        .collect();
+    let new_schema = Arc::new(Schema::new(new_fields));
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut cols = Vec::with_capacity(batch.num_columns());
+        let mut ok = true;
+        for (i, col) in batch.columns().iter().enumerate() {
+            let target = new_schema.field(i).data_type();
+            if col.data_type() == target {
+                cols.push(col.clone());
+            } else if let Ok(casted) = cast(col, target) {
+                cols.push(casted);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if let Ok(nb) = RecordBatch::try_new(new_schema.clone(), cols) {
+                out.push(nb);
+            }
+        }
+    }
+    (new_schema, out)
+}
+
+/// Cast any Utf8View output columns back to standard Arrow Utf8 for C-ABI consumers.
+fn downgrade_output_string_views(
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> (SchemaRef, Vec<RecordBatch>) {
+    let has_view = schema
+        .fields()
+        .iter()
+        .any(|f| matches!(f.data_type(), DataType::Utf8View));
+    if !has_view {
+        return (schema, batches);
+    }
+    let new_fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            if matches!(f.data_type(), DataType::Utf8View) {
+                Arc::new(Field::new(f.name(), DataType::Utf8, f.is_nullable()))
+            } else {
+                f.clone()
+            }
+        })
+        .collect();
+    let new_schema = Arc::new(Schema::new(new_fields));
+    let mut out = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut cols = Vec::with_capacity(batch.num_columns());
+        for (i, col) in batch.columns().iter().enumerate() {
+            let target = new_schema.field(i).data_type();
+            if col.data_type() == target {
+                cols.push(col.clone());
+            } else if let Ok(casted) = cast(col, target) {
+                cols.push(casted);
+            } else {
+                cols.push(col.clone());
+            }
+        }
+        if let Ok(nb) = RecordBatch::try_new(new_schema.clone(), cols) {
+            out.push(nb);
+        }
+    }
+    (new_schema, out)
+}
+
+/// Partition RecordBatches across CPU cores using zero-copy Arrow slices for parallel execution.
+fn partition_batches(batches: Vec<RecordBatch>, num_parts: usize) -> Vec<Vec<RecordBatch>> {
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    if total_rows < 8192 || num_parts <= 1 {
+        return vec![batches];
+    }
+    let target_chunk = (total_rows + num_parts - 1) / num_parts;
+    let mut parts: Vec<Vec<RecordBatch>> = vec![Vec::new(); num_parts];
+    let mut p_idx = 0usize;
+    let mut p_rows = 0usize;
+    for batch in batches {
+        let mut offset = 0usize;
+        let len = batch.num_rows();
+        while offset < len {
+            let take = (len - offset).min(target_chunk.saturating_sub(p_rows).max(1));
+            parts[p_idx].push(batch.slice(offset, take));
+            offset += take;
+            p_rows += take;
+            if p_rows >= target_chunk && p_idx + 1 < num_parts {
+                p_idx += 1;
+                p_rows = 0;
+            }
+        }
+    }
+    parts.retain(|p| !p.is_empty());
+    if parts.is_empty() {
+        vec![Vec::new()]
+    } else {
+        parts
+    }
 }
 
 enum CompiledPlan {
@@ -185,14 +321,43 @@ unsafe extern "C" fn df_execute(
         CompiledPlan::SqlText(_, t) | CompiledPlan::SubstraitBytes(_, t) => t.clone(),
     };
 
-    let ctx = SessionContext::new();
+    let provider_key = snap_ref.table_provider_ctx as usize;
+    let snap_lsn = snap_ref.snapshot_lsn;
+    let n_parts = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(16);
+
+    let mut guard = match eng.cache.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+
+    let needs_reset = match guard.as_ref() {
+        Some(c) => c.provider_ctx != provider_key || c.snapshot_lsn != snap_lsn,
+        None => true,
+    };
+    if needs_reset {
+        *guard = Some(SnapshotCache {
+            provider_ctx: provider_key,
+            snapshot_lsn: snap_lsn,
+            ctx: SessionContext::new(),
+            registered: HashSet::new(),
+            plans: HashMap::new(),
+        });
+    }
+    let cache = guard.as_mut().unwrap();
+
     for tname in &tables {
+        if cache.registered.contains(tname) {
+            continue;
+        }
         let c_name = CString::new(tname.as_str()).unwrap();
         let mut ffi_stream = FFI_ArrowArrayStream::empty();
         let rc = open_fn(
             snap_ref.table_provider_ctx,
             c_name.as_ptr(),
-            snap_ref.snapshot_lsn,
+            snap_lsn,
             &mut ffi_stream as *mut FFI_ArrowArrayStream,
         );
         if rc != 0 {
@@ -210,9 +375,11 @@ unsafe extern "C" fn df_execute(
                 return -1;
             }
         };
-        let schema: SchemaRef = reader.schema();
-        let batches: Vec<RecordBatch> = reader.filter_map(|b| b.ok()).collect();
-        let mem = match MemTable::try_new(schema, vec![batches]) {
+        let raw_schema: SchemaRef = reader.schema();
+        let raw_batches: Vec<RecordBatch> = reader.filter_map(|b| b.ok()).collect();
+        let (schema, batches) = upgrade_to_string_view(raw_schema, raw_batches);
+        let partitions = partition_batches(batches, n_parts);
+        let mem = match MemTable::try_new(schema, partitions) {
             Ok(m) => m,
             Err(e) => {
                 if !err_msg.is_null() {
@@ -221,31 +388,50 @@ unsafe extern "C" fn df_execute(
                 return -1;
             }
         };
-        let _ = ctx.register_table(tname.as_str(), Arc::new(mem));
+        let _ = cache.ctx.register_table(tname.as_str(), Arc::new(mem));
+        cache.registered.insert(tname.clone());
     }
 
     let exec_res: Result<(SchemaRef, Vec<RecordBatch>), String> = eng.rt.block_on(async {
         match plan {
             CompiledPlan::SqlText(sql, _) => {
-                // Compile SQL -> Optimize -> Substrait Protobuf -> DataFusion Substrait Consumer (true Substrait roundtrip!)
-                let df = ctx.sql(sql).await.map_err(|e| e.to_string())?;
-                let optimized = ctx.state().optimize(df.logical_plan()).map_err(|e| e.to_string())?;
-                let sub_plan = to_substrait_plan(&optimized, &ctx)
-                    .map_err(|e| e.to_string())?;
-                let consumed = from_substrait_plan(&ctx, &sub_plan)
+                let consumed = if let Some(cached_lp) = cache.plans.get(sql) {
+                    cached_lp.clone()
+                } else {
+                    // Compile SQL -> Optimize -> Substrait Protobuf -> DataFusion Substrait Consumer
+                    let df = cache.ctx.sql(sql).await.map_err(|e| e.to_string())?;
+                    let optimized = cache
+                        .ctx
+                        .state()
+                        .optimize(df.logical_plan())
+                        .map_err(|e| e.to_string())?;
+                    let sub_plan = to_substrait_plan(&optimized, &cache.ctx)
+                        .map_err(|e| e.to_string())?;
+                    let lp = from_substrait_plan(&cache.ctx, &sub_plan)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    cache.plans.insert(sql.clone(), lp.clone());
+                    lp
+                };
+                let out_df = cache
+                    .ctx
+                    .execute_logical_plan(consumed)
                     .await
                     .map_err(|e| e.to_string())?;
-                let out_df = ctx.execute_logical_plan(consumed).await.map_err(|e| e.to_string())?;
                 let schema = Arc::new(out_df.schema().as_arrow().clone());
                 let batches = out_df.collect().await.map_err(|e| e.to_string())?;
                 Ok((schema, batches))
             }
             CompiledPlan::SubstraitBytes(bytes, _) => {
                 let sub_plan = SubstraitPlan::decode(bytes.as_slice()).map_err(|e| e.to_string())?;
-                let consumed = from_substrait_plan(&ctx, &sub_plan)
+                let consumed = from_substrait_plan(&cache.ctx, &sub_plan)
                     .await
                     .map_err(|e| e.to_string())?;
-                let out_df = ctx.execute_logical_plan(consumed).await.map_err(|e| e.to_string())?;
+                let out_df = cache
+                    .ctx
+                    .execute_logical_plan(consumed)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let schema = Arc::new(out_df.schema().as_arrow().clone());
                 let batches = out_df.collect().await.map_err(|e| e.to_string())?;
                 Ok((schema, batches))
@@ -254,7 +440,8 @@ unsafe extern "C" fn df_execute(
     });
 
     match exec_res {
-        Ok((schema, batches)) => {
+        Ok((raw_schema, raw_batches)) => {
+            let (schema, batches) = downgrade_output_string_views(raw_schema, raw_batches);
             let iter = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
             let ffi_out = FFI_ArrowArrayStream::new(Box::new(iter));
             std::ptr::write(out_stream, ffi_out);
@@ -296,7 +483,10 @@ pub unsafe extern "C" fn sqlite_ltap_plugin_init(
         Ok(r) => r,
         Err(_) => return -1,
     };
-    let eng = Box::new(DataFusionEngine { rt });
+    let eng = Box::new(DataFusionEngine {
+        rt,
+        cache: Mutex::new(None),
+    });
     *out_engine = Box::into_raw(eng) as *mut c_void;
     *out_vtable = OlapEngineVTable {
         get_capabilities: Some(df_get_capabilities),

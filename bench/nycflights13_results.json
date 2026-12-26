@@ -1,0 +1,96 @@
+{
+  "dataset": "nycflights13 (0.0.3)",
+  "rows": 336776,
+  "sqlite_version": "3.55.0",
+  "expected_groups": 224,
+  "expected_row0": [
+    "JFK",
+    "LAX",
+    11262,
+    11159,
+    344,
+    2216
+  ],
+  "query": "SELECT origin, dest,\n       count(*) AS scheduled,\n       count(arr_delay) AS observed,\n       count(DISTINCT tailnum) AS aircraft,\n       sum(CASE WHEN arr_delay >= 15 THEN 1 ELSE 0 END) AS late\nFROM flights\nGROUP BY origin, dest\nORDER BY scheduled DESC, origin, dest;",
+  "benchmarks": {
+    "sqlite_no_index": {
+      "median_ms": 322.988,
+      "runs_ms": [
+        306.1,
+        322.988,
+        320.407,
+        338.03,
+        334.819,
+        331.72,
+        308.617
+      ]
+    },
+    "sqlite_route_index": {
+      "median_ms": 472.882,
+      "runs_ms": [
+        860.276,
+        472.882,
+        519.614,
+        449.636,
+        445.136,
+        452.821,
+        490.249
+      ]
+    },
+    "sqlite_covering_index": {
+      "median_ms": 57.866,
+      "runs_ms": [
+        57.21,
+        58.585,
+        57.866,
+        52.036,
+        53.33,
+        57.873,
+        61.239
+      ]
+    },
+    "kairnsdb_python_datafusion": {
+      "median_ms": 7.168,
+      "sync_ms": 1556.36,
+      "runs_ms": [
+        7.24,
+        6.763,
+        8.554,
+        6.806,
+        6.86,
+        9.703,
+        7.168
+      ],
+      "routed_to_plane2": true
+    },
+    "kairnsdb_python_duckdb": {
+      "median_ms": 17.73,
+      "sync_ms": 1603.64,
+      "runs_ms": [
+        18.366,
+        17.73,
+        17.17,
+        18.4,
+        17.426,
+        17.627,
+        17.795
+      ],
+      "routed_to_plane2": true
+    },
+    "kairnsdb_native_micro_simd": {
+      "median_ms": 19.642,
+      "routed_to_plane2": true,
+      "plane1_sync_ms": 806.42
+    },
+    "kairnsdb_native_datafusion": {
+      "median_ms": 17.147,
+      "routed_to_plane2": true,
+      "plane1_sync_ms": 806.42
+    },
+    "kairnsdb_native_duckdb": {
+      "median_ms": 41.047,
+      "routed_to_plane2": true,
+      "plane1_sync_ms": 806.42
+    }
+  }
+}

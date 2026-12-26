@@ -646,7 +646,7 @@ int duck_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
 
   auto ds = std::make_shared<DuckResultStream>();
   ds->ncols = duckdb_column_count(&res);
-  ds->nrows = duckdb_row_count(&res);
+  ds->nrows = 0;
   ds->col_names.resize(ds->ncols);
   ds->col_formats.resize(ds->ncols);
   ds->validities.resize(ds->ncols);
@@ -655,44 +655,129 @@ int duck_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
   ds->str_offs.resize(ds->ncols);
   ds->str_data.resize(ds->ncols);
 
+  std::vector<duckdb_type> col_types(ds->ncols);
   for (idx_t c = 0; c < ds->ncols; ++c) {
     const char* nm = duckdb_column_name(&res, c);
     ds->col_names[c] = nm ? nm : ("c" + std::to_string(c));
     duckdb_type dt = duckdb_column_type(&res, c);
+    col_types[c] = dt;
     if (dt == DUCKDB_TYPE_BIGINT || dt == DUCKDB_TYPE_INTEGER || dt == DUCKDB_TYPE_SMALLINT ||
-        dt == DUCKDB_TYPE_TINYINT || dt == DUCKDB_TYPE_HUGEINT || dt == DUCKDB_TYPE_UBIGINT) {
+        dt == DUCKDB_TYPE_TINYINT || dt == DUCKDB_TYPE_HUGEINT || dt == DUCKDB_TYPE_UBIGINT ||
+        dt == DUCKDB_TYPE_UINTEGER || dt == DUCKDB_TYPE_USMALLINT || dt == DUCKDB_TYPE_UTINYINT) {
       ds->col_formats[c] = 'l';
-      ds->i64_cols[c].assign(ds->nrows, 0);
     } else if (dt == DUCKDB_TYPE_DOUBLE || dt == DUCKDB_TYPE_FLOAT || dt == DUCKDB_TYPE_DECIMAL) {
       ds->col_formats[c] = 'g';
-      ds->f64_cols[c].assign(ds->nrows, 0.0);
     } else {
       ds->col_formats[c] = 'u';
-      ds->str_offs[c].assign(ds->nrows + 1, 0);
+      ds->str_offs[c].push_back(0);
     }
-    ds->validities[c].assign((ds->nrows + 7) / 8 + 1, 0);
   }
 
-  for (idx_t r = 0; r < ds->nrows; ++r) {
+  // Vectorized chunk extraction via duckdb_fetch_chunk (avoids deprecated row-by-row API)
+  while (true) {
+    duckdb_data_chunk chunk = duckdb_fetch_chunk(res);
+    if (!chunk) break;
+    idx_t chunk_rows = duckdb_data_chunk_get_size(chunk);
+    if (chunk_rows == 0) {
+      duckdb_destroy_data_chunk(&chunk);
+      break;
+    }
+
+    idx_t base_row = ds->nrows;
+    ds->nrows += chunk_rows;
+    size_t valid_bytes = (ds->nrows + 7) / 8 + 1;
+
     for (idx_t c = 0; c < ds->ncols; ++c) {
-      if (duckdb_value_is_null(&res, c, r)) {
-        if (ds->col_formats[c] == 'u') ds->str_offs[c][r + 1] = ds->str_offs[c][r];
-        continue;
-      }
-      ds->validities[c][r >> 3] |= static_cast<uint8_t>(1u << (r & 7u));
+      ds->validities[c].resize(valid_bytes, 0);
+      duckdb_vector vec = duckdb_data_chunk_get_vector(chunk, c);
+      uint64_t* validity = duckdb_vector_get_validity(vec);
+      void* vdata = duckdb_vector_get_data(vec);
+      duckdb_type dt = col_types[c];
+
       if (ds->col_formats[c] == 'l') {
-        ds->i64_cols[c][r] = duckdb_value_int64(&res, c, r);
-      } else if (ds->col_formats[c] == 'g') {
-        ds->f64_cols[c][r] = duckdb_value_double(&res, c, r);
-      } else {
-        char* s = duckdb_value_varchar(&res, c, r);
-        if (s) {
-          ds->str_data[c].append(s);
-          duckdb_free(s);
+        ds->i64_cols[c].resize(ds->nrows, 0);
+        for (idx_t r = 0; r < chunk_rows; ++r) {
+          if (validity && !duckdb_validity_row_is_valid(validity, r)) continue;
+          idx_t gr = base_row + r;
+          ds->validities[c][gr >> 3] |= static_cast<uint8_t>(1u << (gr & 7u));
+          int64_t val = 0;
+          switch (dt) {
+            case DUCKDB_TYPE_BIGINT: val = static_cast<const int64_t*>(vdata)[r]; break;
+            case DUCKDB_TYPE_INTEGER: val = static_cast<const int32_t*>(vdata)[r]; break;
+            case DUCKDB_TYPE_SMALLINT: val = static_cast<const int16_t*>(vdata)[r]; break;
+            case DUCKDB_TYPE_TINYINT: val = static_cast<const int8_t*>(vdata)[r]; break;
+            case DUCKDB_TYPE_UBIGINT: val = static_cast<int64_t>(static_cast<const uint64_t*>(vdata)[r]); break;
+            case DUCKDB_TYPE_UINTEGER: val = static_cast<int64_t>(static_cast<const uint32_t*>(vdata)[r]); break;
+            case DUCKDB_TYPE_USMALLINT: val = static_cast<int64_t>(static_cast<const uint16_t*>(vdata)[r]); break;
+            case DUCKDB_TYPE_UTINYINT: val = static_cast<int64_t>(static_cast<const uint8_t*>(vdata)[r]); break;
+            case DUCKDB_TYPE_HUGEINT: {
+              duckdb_hugeint h = static_cast<const duckdb_hugeint*>(vdata)[r];
+              val = static_cast<int64_t>(h.lower);
+              break;
+            }
+            default: break;
+          }
+          ds->i64_cols[c][gr] = val;
         }
-        ds->str_offs[c][r + 1] = static_cast<int32_t>(ds->str_data[c].size());
+      } else if (ds->col_formats[c] == 'g') {
+        ds->f64_cols[c].resize(ds->nrows, 0.0);
+        double dec_scale = 1.0;
+        duckdb_type dec_internal = DUCKDB_TYPE_INVALID;
+        if (dt == DUCKDB_TYPE_DECIMAL) {
+          duckdb_logical_type lt = duckdb_vector_get_column_type(vec);
+          uint8_t scale = duckdb_decimal_scale(lt);
+          dec_internal = duckdb_decimal_internal_type(lt);
+          duckdb_destroy_logical_type(&lt);
+          for (uint8_t s = 0; s < scale; ++s) dec_scale *= 10.0;
+        }
+        for (idx_t r = 0; r < chunk_rows; ++r) {
+          if (validity && !duckdb_validity_row_is_valid(validity, r)) continue;
+          idx_t gr = base_row + r;
+          ds->validities[c][gr >> 3] |= static_cast<uint8_t>(1u << (gr & 7u));
+          double val = 0.0;
+          if (dt == DUCKDB_TYPE_DOUBLE) {
+            val = static_cast<const double*>(vdata)[r];
+          } else if (dt == DUCKDB_TYPE_FLOAT) {
+            val = static_cast<double>(static_cast<const float*>(vdata)[r]);
+          } else if (dt == DUCKDB_TYPE_DECIMAL) {
+            if (dec_internal == DUCKDB_TYPE_SMALLINT) val = static_cast<const int16_t*>(vdata)[r] / dec_scale;
+            else if (dec_internal == DUCKDB_TYPE_INTEGER) val = static_cast<const int32_t*>(vdata)[r] / dec_scale;
+            else if (dec_internal == DUCKDB_TYPE_BIGINT) val = static_cast<const int64_t*>(vdata)[r] / dec_scale;
+            else if (dec_internal == DUCKDB_TYPE_HUGEINT) {
+              val = duckdb_hugeint_to_double(static_cast<const duckdb_hugeint*>(vdata)[r]) / dec_scale;
+            }
+          }
+          ds->f64_cols[c][gr] = val;
+        }
+      } else {
+        ds->str_offs[c].reserve(ds->nrows + 1);
+        if (dt == DUCKDB_TYPE_VARCHAR) {
+          auto* strs = static_cast<duckdb_string_t*>(vdata);
+          for (idx_t r = 0; r < chunk_rows; ++r) {
+            idx_t gr = base_row + r;
+            if (!validity || duckdb_validity_row_is_valid(validity, r)) {
+              ds->validities[c][gr >> 3] |= static_cast<uint8_t>(1u << (gr & 7u));
+              uint32_t len = duckdb_string_t_length(strs[r]);
+              const char* ptr = duckdb_string_t_data(&strs[r]);
+              ds->str_data[c].append(ptr, len);
+            }
+            ds->str_offs[c].push_back(static_cast<int32_t>(ds->str_data[c].size()));
+          }
+        } else {
+          for (idx_t r = 0; r < chunk_rows; ++r) {
+            idx_t gr = base_row + r;
+            if (!validity || duckdb_validity_row_is_valid(validity, r)) {
+              ds->validities[c][gr >> 3] |= static_cast<uint8_t>(1u << (gr & 7u));
+              if (dt == DUCKDB_TYPE_BOOLEAN) {
+                ds->str_data[c].append(static_cast<const bool*>(vdata)[r] ? "true" : "false");
+              }
+            }
+            ds->str_offs[c].push_back(static_cast<int32_t>(ds->str_data[c].size()));
+          }
+        }
       }
     }
+    duckdb_destroy_data_chunk(&chunk);
   }
   duckdb_destroy_result(&res);
 

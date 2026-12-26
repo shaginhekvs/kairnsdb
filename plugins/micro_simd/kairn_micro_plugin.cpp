@@ -8,7 +8,9 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__aarch64__)
@@ -31,7 +33,17 @@ namespace {
 // so Hybrid Tier 4 or SQLite handles them safely with zero silent divergence.
 // ============================================================================
 
-enum class AggKind : uint8_t { kCountStar, kSum, kAvg, kMin, kMax, kSumRev };
+enum class AggKind : uint8_t {
+  kCountStar,
+  kCountCol,
+  kCountDistinct,
+  kSum,
+  kSumCase,
+  kAvg,
+  kMin,
+  kMax,
+  kSumRev
+};
 enum class CmpOp : uint8_t { kLt, kLe, kGt, kGe, kEq };
 
 struct Predicate {
@@ -47,6 +59,17 @@ struct AggSpec {
   std::string col;
   std::string col2;  // For SUM(col * (1.0 - col2))
   std::string alias;
+  // For kSumCase: SUM(CASE WHEN col <case_op> case_rhs THEN case_then ELSE case_else END)
+  CmpOp case_op = CmpOp::kGe;
+  double case_rhs = 0.0;
+  double case_then = 1.0;
+  double case_else = 0.0;
+  bool case_int_output = true;
+};
+
+struct OrderTerm {
+  std::string col;  // lower-cased column name or alias
+  bool desc = false;
 };
 
 struct MicroPlan {
@@ -54,6 +77,7 @@ struct MicroPlan {
   std::vector<std::string> group_cols;
   std::vector<AggSpec> aggs;
   std::vector<Predicate> preds;
+  std::vector<OrderTerm> order_by;
   bool order_by_group = false;
   int64_t limit = -1;
   std::atomic<bool> cancelled{false};
@@ -96,9 +120,13 @@ bool parse_micro_sql(const std::string& raw_sql, MicroPlan& out, std::string& er
     err = "not a SELECT";
     return false;
   }
+  if (u.rfind("SELECT DISTINCT ", 0) == 0) {
+    err = "SELECT DISTINCT unsupported in micro-engine";
+    return false;
+  }
   // Fail-closed on constructs outside Tier 1 micro-engine scope
   for (const char* kw : {" JOIN ", " OVER ", " OVER(", " UNION ", " EXISTS ", " IN (",
-                         " DISTINCT ", " CASE ", " LIKE ", " HAVING ", " WITH ", " OFFSET "}) {
+                         " LIKE ", " HAVING ", " WITH ", " OFFSET "}) {
     if (u.find(kw) != std::string::npos) {
       err = std::string("unsupported in micro-engine: ") + kw;
       return false;
@@ -146,6 +174,38 @@ bool parse_micro_sql(const std::string& raw_sql, MicroPlan& out, std::string& er
   }
 
   if (order_pos != std::string::npos) {
+    size_t o_end = std::min({limit_pos, rest.size()});
+    std::string ostr = trim(rest.substr(order_pos + 10, o_end - (order_pos + 10)));
+    std::istringstream oss(ostr);
+    std::string ot;
+    while (std::getline(oss, ot, ',')) {
+      ot = trim(ot);
+      if (ot.empty()) continue;
+      std::string otu = to_upper(ot);
+      OrderTerm term;
+      // Strip optional NULLS FIRST / NULLS LAST (added by SQLite semantic rewriter)
+      if (otu.size() > 12 && otu.substr(otu.size() - 12) == " NULLS FIRST") {
+        ot = trim(ot.substr(0, ot.size() - 12));
+        otu = to_upper(ot);
+      } else if (otu.size() > 11 && otu.substr(otu.size() - 11) == " NULLS LAST") {
+        ot = trim(ot.substr(0, ot.size() - 11));
+        otu = to_upper(ot);
+      }
+      if (otu.size() > 5 && otu.substr(otu.size() - 5) == " DESC") {
+        term.desc = true;
+        term.col = to_lower(trim(ot.substr(0, ot.size() - 5)));
+      } else if (otu.size() > 4 && otu.substr(otu.size() - 4) == " ASC") {
+        term.desc = false;
+        term.col = to_lower(trim(ot.substr(0, ot.size() - 4)));
+      } else {
+        term.col = to_lower(ot);
+      }
+      if (term.col.find(' ') != std::string::npos || term.col.find('(') != std::string::npos) {
+        err = "complex ORDER BY expr unsupported in micro-engine";
+        return false;
+      }
+      out.order_by.push_back(std::move(term));
+    }
     out.order_by_group = !out.group_cols.empty();
   }
   if (limit_pos != std::string::npos) {
@@ -241,21 +301,82 @@ bool parse_micro_sql(const std::string& raw_sql, MicroPlan& out, std::string& er
     agg.alias = alias;
     if (iu == "COUNT(*)" || iu == "COUNT(1)") {
       agg.kind = AggKind::kCountStar;
+    } else if (iu.rfind("COUNT(", 0) == 0 && iu.back() == ')') {
+      std::string inner = trim(item.substr(6, item.size() - 7));
+      std::string inner_u = to_upper(inner);
+      if (inner_u.rfind("DISTINCT ", 0) == 0) {
+        std::string dcol = to_lower(trim(inner.substr(9)));
+        if (dcol.empty() || dcol.find(' ') != std::string::npos || dcol.find('(') != std::string::npos) {
+          err = "unsupported COUNT(DISTINCT) expr";
+          return false;
+        }
+        agg.kind = AggKind::kCountDistinct;
+        agg.col = dcol;
+      } else {
+        std::string ccol = to_lower(inner);
+        if (ccol.empty() || ccol.find(' ') != std::string::npos || ccol.find('(') != std::string::npos) {
+          err = "unsupported COUNT() expr";
+          return false;
+        }
+        agg.kind = AggKind::kCountCol;
+        agg.col = ccol;
+      }
     } else if (iu.rfind("SUM(", 0) == 0 && iu.back() == ')') {
       std::string inner = trim(item.substr(4, item.size() - 5));
-      size_t star = inner.find('*');
-      if (star != std::string::npos) {
-        // SUM(price * (1.0 - disc))
-        agg.kind = AggKind::kSumRev;
-        agg.col = to_lower(trim(inner.substr(0, star)));
-        size_t minus = inner.find('-', star);
-        if (minus == std::string::npos) { err = "unsupported SUM expr"; return false; }
-        std::string c2 = trim(inner.substr(minus + 1));
-        while (!c2.empty() && c2.back() == ')') c2.pop_back();
-        agg.col2 = to_lower(trim(c2));
+      std::string inner_u = to_upper(inner);
+      if (inner_u.rfind("CASE WHEN ", 0) == 0 &&
+          inner_u.size() >= 4 && inner_u.substr(inner_u.size() - 4) == " END") {
+        // SUM(CASE WHEN col <op> num THEN t_val ELSE e_val END)
+        size_t then_pos = inner_u.find(" THEN ", 10);
+        size_t else_pos = (then_pos != std::string::npos) ? inner_u.find(" ELSE ", then_pos + 6) : std::string::npos;
+        if (then_pos == std::string::npos || else_pos == std::string::npos) {
+          err = "unsupported CASE WHEN form";
+          return false;
+        }
+        std::string cond = trim(inner.substr(10, then_pos - 10));
+        std::string t_str = trim(inner.substr(then_pos + 6, else_pos - (then_pos + 6)));
+        std::string e_str = trim(inner.substr(else_pos + 6, inner.size() - 4 - (else_pos + 6)));
+        if (to_upper(cond).find(" AND ") != std::string::npos ||
+            to_upper(cond).find(" OR ") != std::string::npos) {
+          err = "compound CASE WHEN unsupported";
+          return false;
+        }
+        CmpOp op = CmpOp::kEq;
+        size_t op_pos = std::string::npos;
+        size_t op_len = 1;
+        if ((op_pos = cond.find("<=")) != std::string::npos) { op = CmpOp::kLe; op_len = 2; }
+        else if ((op_pos = cond.find(">=")) != std::string::npos) { op = CmpOp::kGe; op_len = 2; }
+        else if ((op_pos = cond.find('<')) != std::string::npos) { op = CmpOp::kLt; op_len = 1; }
+        else if ((op_pos = cond.find('>')) != std::string::npos) { op = CmpOp::kGt; op_len = 1; }
+        else if ((op_pos = cond.find('=')) != std::string::npos) { op = CmpOp::kEq; op_len = 1; }
+        else { err = "unsupported CASE WHEN op"; return false; }
+        agg.kind = AggKind::kSumCase;
+        agg.col = to_lower(trim(cond.substr(0, op_pos)));
+        agg.case_op = op;
+        try {
+          agg.case_rhs = std::stod(trim(cond.substr(op_pos + op_len)));
+          agg.case_then = std::stod(t_str);
+          agg.case_else = std::stod(e_str);
+        } catch (...) {
+          err = "non-numeric CASE WHEN literal";
+          return false;
+        }
+        agg.case_int_output = (t_str.find('.') == std::string::npos && e_str.find('.') == std::string::npos);
       } else {
-        agg.kind = AggKind::kSum;
-        agg.col = to_lower(inner);
+        size_t star = inner.find('*');
+        if (star != std::string::npos) {
+          // SUM(price * (1.0 - disc))
+          agg.kind = AggKind::kSumRev;
+          agg.col = to_lower(trim(inner.substr(0, star)));
+          size_t minus = inner.find('-', star);
+          if (minus == std::string::npos) { err = "unsupported SUM expr"; return false; }
+          std::string c2 = trim(inner.substr(minus + 1));
+          while (!c2.empty() && c2.back() == ')') c2.pop_back();
+          agg.col2 = to_lower(trim(c2));
+        } else {
+          agg.kind = AggKind::kSum;
+          agg.col = to_lower(inner);
+        }
       }
     } else if (iu.rfind("AVG(", 0) == 0 && iu.back() == ')') {
       agg.kind = AggKind::kAvg;
@@ -413,7 +534,8 @@ static void m_release(ArrowArrayStream* st) {
   st->release = nullptr;
 }
 
-// Helper to read numeric value from Arrow column child at row r
+// Helper to read numeric value from Arrow column child at row r.
+// Treats IEEE NaN as SQLite NULL (returns false) for exact SQLite semantic parity.
 inline bool read_numeric(const ArrowArray* child, char fmt, int64_t r, double& out) {
   if (child->buffers[0]) {
     const auto* bm = static_cast<const uint8_t*>(child->buffers[0]);
@@ -421,21 +543,85 @@ inline bool read_numeric(const ArrowArray* child, char fmt, int64_t r, double& o
   }
   if (fmt == 'l') { out = static_cast<double>(static_cast<const int64_t*>(child->buffers[1])[r]); return true; }
   if (fmt == 'i') { out = static_cast<double>(static_cast<const int32_t*>(child->buffers[1])[r]); return true; }
-  if (fmt == 'g') { out = static_cast<const double*>(child->buffers[1])[r]; return true; }
-  if (fmt == 'f') { out = static_cast<double>(static_cast<const float*>(child->buffers[1])[r]); return true; }
+  if (fmt == 'g') {
+    out = static_cast<const double*>(child->buffers[1])[r];
+    return !std::isnan(out);
+  }
+  if (fmt == 'f') {
+    out = static_cast<double>(static_cast<const float*>(child->buffers[1])[r]);
+    return !std::isnan(out);
+  }
   return false;
 }
 
-inline bool read_string(const ArrowArray* child, int64_t r, std::string& out) {
+inline bool read_string_view(const ArrowArray* child, int64_t r, std::string_view& out) {
   if (child->buffers[0]) {
     const auto* bm = static_cast<const uint8_t*>(child->buffers[0]);
     if (((bm[r >> 3] >> (r & 7)) & 1u) == 0) return false;
   }
   const auto* offs = static_cast<const int32_t*>(child->buffers[1]);
   const auto* data = static_cast<const char*>(child->buffers[2]);
-  out.assign(data + offs[r], static_cast<size_t>(offs[r + 1] - offs[r]));
+  out = std::string_view(data + offs[r], static_cast<size_t>(offs[r + 1] - offs[r]));
   return true;
 }
+
+inline bool read_string(const ArrowArray* child, int64_t r, std::string& out) {
+  std::string_view sv;
+  if (!read_string_view(child, r, sv)) return false;
+  out.assign(sv.data(), sv.size());
+  return true;
+}
+
+inline uint64_t fnv1a_bytes(const char* p, size_t n, uint64_t h = 1469598103934665603ULL) {
+  for (size_t i = 0; i < n; ++i) {
+    h ^= static_cast<uint8_t>(p[i]);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+// Compact open-addressing string-to-dense-ID dictionary (zero heap alloc on lookup hit).
+struct StringDict {
+  std::vector<std::string> entries;
+  std::vector<uint64_t> hashes;
+  std::vector<uint32_t> slots;  // UINT32_MAX = empty
+
+  StringDict() : slots(1024, UINT32_MAX) {}
+
+  void grow() {
+    size_t new_cap = slots.size() * 2;
+    std::vector<uint32_t> ns(new_cap, UINT32_MAX);
+    size_t mask = new_cap - 1;
+    for (uint32_t id = 0; id < entries.size(); ++id) {
+      size_t idx = static_cast<size_t>(hashes[id]) & mask;
+      while (ns[idx] != UINT32_MAX) idx = (idx + 1) & mask;
+      ns[idx] = id;
+    }
+    slots.swap(ns);
+  }
+
+  uint32_t intern(std::string_view sv) {
+    if ((entries.size() + 1) * 2 >= slots.size()) grow();
+    uint64_t h = fnv1a_bytes(sv.data(), sv.size());
+    size_t mask = slots.size() - 1;
+    size_t idx = static_cast<size_t>(h) & mask;
+    while (true) {
+      uint32_t id = slots[idx];
+      if (id == UINT32_MAX) {
+        uint32_t nid = static_cast<uint32_t>(entries.size());
+        entries.emplace_back(sv.data(), sv.size());
+        hashes.push_back(h);
+        slots[idx] = nid;
+        return nid;
+      }
+      if (hashes[id] == h && entries[id].size() == sv.size() &&
+          std::memcmp(entries[id].data(), sv.data(), sv.size()) == 0) {
+        return id;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+};
 
 struct AggState {
   int64_t count = 0;
@@ -443,6 +629,31 @@ struct AggState {
   double mn = 1e308;
   double mx = -1e308;
   bool has_val = false;
+  // Dictionary-coded L2-cache-friendly bitset for COUNT(DISTINCT) up to 65,536 IDs
+  std::vector<uint64_t> distinct_bits;
+  std::unique_ptr<std::unordered_set<int64_t>> distinct_overflow;
+
+  inline void add_distinct_id(uint32_t id) {
+    if (id < 65536u) {
+      size_t word = id >> 6;
+      if (word >= distinct_bits.size()) distinct_bits.resize(word + 1, 0ULL);
+      uint64_t mask = 1ULL << (id & 63u);
+      if (!(distinct_bits[word] & mask)) {
+        distinct_bits[word] |= mask;
+        ++count;
+      }
+    } else {
+      if (!distinct_overflow) distinct_overflow = std::make_unique<std::unordered_set<int64_t>>();
+      if (distinct_overflow->insert(static_cast<int64_t>(id)).second) ++count;
+    }
+    has_val = true;
+  }
+
+  inline void add_distinct_i64(int64_t v) {
+    if (!distinct_overflow) distinct_overflow = std::make_unique<std::unordered_set<int64_t>>();
+    if (distinct_overflow->insert(v).second) ++count;
+    has_val = true;
+  }
 };
 
 static const char* const kMicroUris[] = {"urn:sqlite:semantics:v1"};
@@ -553,22 +764,109 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
     baggs.push_back(ba);
   }
 
+  // Resolve ORDER BY targets (group columns or aggregate aliases); fail-closed on unknown
+  struct ResolvedOrder {
+    bool is_group = true;
+    size_t idx = 0;  // index in group_cols or baggs
+    bool desc = false;
+  };
+  std::vector<ResolvedOrder> rorders;
+  for (const auto& ot : plan->order_by) {
+    bool matched = false;
+    for (size_t gi = 0; gi < plan->group_cols.size(); ++gi) {
+      if (plan->group_cols[gi] == ot.col) {
+        rorders.push_back(ResolvedOrder{true, gi, ot.desc});
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      for (size_t ai = 0; ai < baggs.size(); ++ai) {
+        if (to_lower(baggs[ai].spec.alias) == ot.col) {
+          rorders.push_back(ResolvedOrder{false, ai, ot.desc});
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      if (sc.release) sc.release(&sc);
+      if (in.release) in.release(&in);
+      if (err_msg) *err_msg = dup_cstr("unknown ORDER BY target: " + ot.col);
+      return -1;
+    }
+  }
+
   // Per-query Tier 1 BumpArena for selection vector (O(1) teardown)
   ltap::BumpArena arena(eng->pool, 512 * 1024);
 
-  // Hill-Climb #2: Zero-allocation flat string_view group table for single-col string GROUP BY
-  // (avoids 100K+ heap std::string allocations and unordered_map node overhead!)
-  struct FlatGroup {
-    std::string key;
+  // Per-aggregate string dictionary for fast dictionary-coded COUNT(DISTINCT str_col)
+  std::vector<StringDict> distinct_dicts(baggs.size());
+
+  // Zero-allocation open-addressing hash table for 1- or 2-column string GROUP BY
+  // (avoids 300K+ heap std::string allocations and std::unordered_map node churn)
+  struct GroupSlot {
+    std::string k0;
+    std::string k1;
+    bool null0 = false;
+    bool null1 = false;
     uint64_t hash = 0;
     std::vector<AggState> aggs;
   };
-  std::vector<FlatGroup> flat_groups;
+  std::vector<GroupSlot> fast_groups;
+  std::vector<uint32_t> fast_ht(1024, UINT32_MAX);
   std::unordered_map<std::string, std::vector<AggState>> groups;
   std::vector<AggState> ungrouped(baggs.size());
 
-  const bool fast_single_str_group =
-      (grp_idxs.size() == 1 && col_fmts[static_cast<size_t>(grp_idxs[0])] == 'u');
+  const bool fast_str_group =
+      ((grp_idxs.size() == 1 && col_fmts[static_cast<size_t>(grp_idxs[0])] == 'u') ||
+       (grp_idxs.size() == 2 && col_fmts[static_cast<size_t>(grp_idxs[0])] == 'u' &&
+        col_fmts[static_cast<size_t>(grp_idxs[1])] == 'u'));
+
+  auto lookup_or_insert_fast_group = [&](std::string_view s0, bool n0,
+                                         std::string_view s1, bool n1) -> std::vector<AggState>& {
+    if ((fast_groups.size() + 1) * 2 >= fast_ht.size()) {
+      size_t new_cap = fast_ht.size() * 2;
+      std::vector<uint32_t> nht(new_cap, UINT32_MAX);
+      size_t nmask = new_cap - 1;
+      for (uint32_t gid = 0; gid < fast_groups.size(); ++gid) {
+        size_t pos = static_cast<size_t>(fast_groups[gid].hash) & nmask;
+        while (nht[pos] != UINT32_MAX) pos = (pos + 1) & nmask;
+        nht[pos] = gid;
+      }
+      fast_ht.swap(nht);
+    }
+    uint64_t h = n0 ? 0x9e3779b97f4a7c15ULL : fnv1a_bytes(s0.data(), s0.size());
+    if (grp_idxs.size() == 2) {
+      h ^= 0x517cc1b727220a95ULL;
+      h = n1 ? (h * 1099511628211ULL) : fnv1a_bytes(s1.data(), s1.size(), h);
+    }
+    size_t mask = fast_ht.size() - 1;
+    size_t pos = static_cast<size_t>(h) & mask;
+    while (true) {
+      uint32_t gid = fast_ht[pos];
+      if (gid == UINT32_MAX) {
+        uint32_t ngid = static_cast<uint32_t>(fast_groups.size());
+        GroupSlot gs;
+        gs.null0 = n0;
+        gs.null1 = n1;
+        if (!n0) gs.k0.assign(s0.data(), s0.size());
+        if (grp_idxs.size() == 2 && !n1) gs.k1.assign(s1.data(), s1.size());
+        gs.hash = h;
+        gs.aggs.resize(baggs.size());
+        fast_groups.push_back(std::move(gs));
+        fast_ht[pos] = ngid;
+        return fast_groups[ngid].aggs;
+      }
+      auto& g = fast_groups[gid];
+      if (g.hash == h && g.null0 == n0 && (n0 || (g.k0.size() == s0.size() && std::memcmp(g.k0.data(), s0.data(), s0.size()) == 0)) &&
+          (grp_idxs.size() == 1 ||
+           (g.null1 == n1 && (n1 || (g.k1.size() == s1.size() && std::memcmp(g.k1.data(), s1.data(), s1.size()) == 0))))) {
+        return g.aggs;
+      }
+      pos = (pos + 1) & mask;
+    }
+  };
 
   // Check if all predicates are numeric (enables hoisted direct pointer filter loop)
   bool all_num_preds = true;
@@ -585,7 +883,9 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
     auto* sel = static_cast<uint32_t*>(arena.allocate(static_cast<size_t>(n) * sizeof(uint32_t), 64));
     size_t sel_n = 0;
 
-    if (all_num_preds && bpreds.size() <= 4) {
+    if (bpreds.empty()) {
+      sel_n = static_cast<size_t>(n);
+    } else if (all_num_preds && bpreds.size() <= 4) {
       // Vectorized / branchless-friendly hoisted column-pointer filter
       const void* pdata[4] = {};
       const uint8_t* pval[4] = {};
@@ -610,6 +910,7 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
           if (pval[k] && (((pval[k][ri >> 3] >> (ri & 7)) & 1u) == 0)) { ok = false; break; }
           double v = (pfmt[k] == 'l') ? static_cast<double>(static_cast<const int64_t*>(pdata[k])[ri])
                                       : static_cast<const double*>(pdata[k])[ri];
+          if (std::isnan(v)) { ok = false; break; }
           CmpOp op = pop[k];
           bool pass = (op == CmpOp::kLt) ? (v < prhs[k])
                     : (op == CmpOp::kLe) ? (v <= prhs[k])
@@ -627,8 +928,8 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
           const ArrowArray* ch = batch.children[bp.idx];
           int64_t ri = r + ch->offset;
           if (bp.p.is_str) {
-            std::string sv;
-            if (!read_string(ch, ri, sv) || sv != bp.p.str_val) { ok = false; break; }
+            std::string_view sv;
+            if (!read_string_view(ch, ri, sv) || sv != bp.p.str_val) { ok = false; break; }
           } else {
             double v = 0.0;
             if (!read_numeric(ch, bp.fmt, ri, v)) { ok = false; break; }
@@ -646,40 +947,20 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
       }
     }
 
-    // Hoisted pointers for fast aggregation
-    const int32_t* grp_offs = nullptr;
-    const char* grp_data = nullptr;
-    int64_t grp_col_off = 0;
-    if (fast_single_str_group) {
-      const ArrowArray* gch = batch.children[grp_idxs[0]];
-      grp_offs = static_cast<const int32_t*>(gch->buffers[1]);
-      grp_data = static_cast<const char*>(gch->buffers[2]);
-      grp_col_off = gch->offset;
-    }
+    // Hoisted pointers for fast 1- or 2-column string GROUP BY
+    const ArrowArray* gch0 = fast_str_group ? batch.children[grp_idxs[0]] : nullptr;
+    const ArrowArray* gch1 = (fast_str_group && grp_idxs.size() == 2) ? batch.children[grp_idxs[1]] : nullptr;
+    const bool no_preds = bpreds.empty();
 
     // Aggregate over selected rows
     for (size_t s = 0; s < sel_n; ++s) {
-      int64_t r = sel[s];
+      int64_t r = no_preds ? static_cast<int64_t>(s) : static_cast<int64_t>(sel[s]);
       std::vector<AggState>* st_vec = &ungrouped;
-      if (fast_single_str_group) {
-        int64_t ri = r + grp_col_off;
-        const char* sp = grp_data + grp_offs[ri];
-        size_t slen = static_cast<size_t>(grp_offs[ri + 1] - grp_offs[ri]);
-        // FNV-1a hash + linear scan (optimal for low/medium cardinality < 128 groups)
-        uint64_t h = 1469598103934665603ULL;
-        for (size_t k = 0; k < slen; ++k) { h ^= static_cast<uint8_t>(sp[k]); h *= 1099511628211ULL; }
-        FlatGroup* found = nullptr;
-        for (auto& fg : flat_groups) {
-          if (fg.hash == h && fg.key.size() == slen && std::memcmp(fg.key.data(), sp, slen) == 0) {
-            found = &fg;
-            break;
-          }
-        }
-        if (!found) {
-          flat_groups.push_back(FlatGroup{std::string(sp, slen), h, std::vector<AggState>(baggs.size())});
-          found = &flat_groups.back();
-        }
-        st_vec = &found->aggs;
+      if (fast_str_group) {
+        std::string_view s0, s1;
+        bool n0 = !read_string_view(gch0, r + gch0->offset, s0);
+        bool n1 = (gch1 != nullptr) ? !read_string_view(gch1, r + gch1->offset, s1) : false;
+        st_vec = &lookup_or_insert_fast_group(s0, n0, s1, n1);
       } else if (!grp_idxs.empty()) {
         std::string key;
         for (size_t gi = 0; gi < grp_idxs.size(); ++gi) {
@@ -687,8 +968,8 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
           int64_t cidx = grp_idxs[gi];
           const ArrowArray* ch = batch.children[cidx];
           if (col_fmts[static_cast<size_t>(cidx)] == 'u') {
-            std::string sv;
-            if (read_string(ch, r + ch->offset, sv)) key += sv;
+            std::string_view sv;
+            if (read_string_view(ch, r + ch->offset, sv)) key.append(sv.data(), sv.size());
           } else {
             double nv = 0.0;
             if (read_numeric(ch, col_fmts[static_cast<size_t>(cidx)], r + ch->offset, nv))
@@ -703,10 +984,59 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
       for (size_t ai = 0; ai < baggs.size(); ++ai) {
         const auto& ba = baggs[ai];
         auto& st = (*st_vec)[ai];
-        if (ba.spec.kind == AggKind::kCountStar) {
+        const auto kind = ba.spec.kind;
+        if (kind == AggKind::kCountStar) {
           ++st.count;
           st.has_val = true;
-        } else if (ba.spec.kind == AggKind::kSumRev) {
+        } else if (kind == AggKind::kCountCol) {
+          const ArrowArray* ch = batch.children[ba.idx1];
+          int64_t ri = r + ch->offset;
+          bool valid = true;
+          if (ba.fmt1 == 'u') {
+            std::string_view sv;
+            valid = read_string_view(ch, ri, sv);
+          } else {
+            double v = 0.0;
+            valid = read_numeric(ch, ba.fmt1, ri, v);
+          }
+          if (valid) ++st.count;
+          st.has_val = true;
+        } else if (kind == AggKind::kCountDistinct) {
+          const ArrowArray* ch = batch.children[ba.idx1];
+          int64_t ri = r + ch->offset;
+          if (ba.fmt1 == 'u') {
+            std::string_view sv;
+            if (read_string_view(ch, ri, sv)) {
+              uint32_t id = distinct_dicts[ai].intern(sv);
+              st.add_distinct_id(id);
+            }
+          } else {
+            double v = 0.0;
+            if (read_numeric(ch, ba.fmt1, ri, v)) {
+              int64_t bits = 0;
+              if (ba.fmt1 == 'l' || ba.fmt1 == 'i') bits = static_cast<int64_t>(v);
+              else std::memcpy(&bits, &v, sizeof(bits));
+              st.add_distinct_i64(bits);
+            }
+          }
+          st.has_val = true;
+        } else if (kind == AggKind::kSumCase) {
+          const ArrowArray* ch = batch.children[ba.idx1];
+          double v = 0.0;
+          bool pass = false;
+          if (read_numeric(ch, ba.fmt1, r + ch->offset, v)) {
+            switch (ba.spec.case_op) {
+              case CmpOp::kLt: pass = (v < ba.spec.case_rhs); break;
+              case CmpOp::kLe: pass = (v <= ba.spec.case_rhs); break;
+              case CmpOp::kGt: pass = (v > ba.spec.case_rhs); break;
+              case CmpOp::kGe: pass = (v >= ba.spec.case_rhs); break;
+              case CmpOp::kEq: pass = (v == ba.spec.case_rhs); break;
+            }
+          }
+          st.sum += pass ? ba.spec.case_then : ba.spec.case_else;
+          ++st.count;
+          st.has_val = true;
+        } else if (kind == AggKind::kSumRev) {
           double v1 = 0.0, v2 = 0.0;
           if (read_numeric(batch.children[ba.idx1], ba.fmt1, r + batch.children[ba.idx1]->offset, v1) &&
               read_numeric(batch.children[ba.idx2], ba.fmt2, r + batch.children[ba.idx2]->offset, v2)) {
@@ -731,10 +1061,6 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
     arena.reset();  // O(1) per-batch reset
   }
 
-  if (fast_single_str_group) {
-    for (auto& fg : flat_groups) groups[std::move(fg.key)] = std::move(fg.aggs);
-  }
-
   if (sc.release) sc.release(&sc);
   if (in.release) in.release(&in);
 
@@ -756,21 +1082,97 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
   for (size_t ai = 0; ai < baggs.size(); ++ai) {
     size_t c = grp_idxs.size() + ai;
     res->names[c] = baggs[ai].spec.alias;
-    if (baggs[ai].spec.kind == AggKind::kCountStar) res->fmts[c] = 'l';
-    else if ((baggs[ai].spec.kind == AggKind::kMin || baggs[ai].spec.kind == AggKind::kMax) &&
-             baggs[ai].fmt1 == 'l') res->fmts[c] = 'l';
-    else res->fmts[c] = 'g';
+    const auto kind = baggs[ai].spec.kind;
+    if (kind == AggKind::kCountStar || kind == AggKind::kCountCol || kind == AggKind::kCountDistinct) {
+      res->fmts[c] = 'l';
+    } else if (kind == AggKind::kSumCase && baggs[ai].spec.case_int_output) {
+      res->fmts[c] = 'l';
+    } else if ((kind == AggKind::kMin || kind == AggKind::kMax) && baggs[ai].fmt1 == 'l') {
+      res->fmts[c] = 'l';
+    } else {
+      res->fmts[c] = 'g';
+    }
   }
 
-  std::vector<std::pair<std::string, std::vector<AggState>>> ordered;
+  struct OutputRow {
+    std::string g0;
+    std::string g1;
+    bool g0_null = false;
+    bool g1_null = false;
+    std::vector<AggState> aggs;
+  };
+  std::vector<OutputRow> ordered;
   if (grp_idxs.empty()) {
-    ordered.emplace_back("", ungrouped);
-  } else {
-    for (auto& kv : groups) ordered.emplace_back(kv.first, std::move(kv.second));
-    if (plan->order_by_group) {
-      std::sort(ordered.begin(), ordered.end(),
-                [](const auto& a, const auto& b) { return a.first < b.first; });
+    ordered.push_back(OutputRow{"", "", false, false, std::move(ungrouped)});
+  } else if (fast_str_group) {
+    ordered.reserve(fast_groups.size());
+    for (auto& fg : fast_groups) {
+      ordered.push_back(OutputRow{std::move(fg.k0), std::move(fg.k1), fg.null0, fg.null1, std::move(fg.aggs)});
     }
+  } else {
+    ordered.reserve(groups.size());
+    for (auto& kv : groups) {
+      OutputRow row;
+      size_t sep = kv.first.find('\x1f');
+      if (sep == std::string::npos) {
+        row.g0 = kv.first;
+      } else {
+        row.g0 = kv.first.substr(0, sep);
+        row.g1 = kv.first.substr(sep + 1);
+      }
+      row.aggs = std::move(kv.second);
+      ordered.push_back(std::move(row));
+    }
+  }
+
+  auto agg_val_double = [&](const AggState& st, size_t ai) -> double {
+    const auto kind = baggs[ai].spec.kind;
+    if (kind == AggKind::kCountStar || kind == AggKind::kCountCol || kind == AggKind::kCountDistinct) {
+      return static_cast<double>(st.count);
+    }
+    if (kind == AggKind::kSum || kind == AggKind::kSumRev || kind == AggKind::kSumCase) return st.sum;
+    if (kind == AggKind::kAvg) return st.count > 0 ? (st.sum / static_cast<double>(st.count)) : 0.0;
+    if (kind == AggKind::kMin) return st.mn;
+    return st.mx;
+  };
+
+  if (!rorders.empty()) {
+    std::sort(ordered.begin(), ordered.end(), [&](const OutputRow& a, const OutputRow& b) {
+      for (const auto& ro : rorders) {
+        int cmp = 0;
+        if (ro.is_group) {
+          bool an = (ro.idx == 0) ? a.g0_null : a.g1_null;
+          bool bn = (ro.idx == 0) ? b.g0_null : b.g1_null;
+          if (an != bn) {
+            cmp = an ? -1 : 1;
+          } else if (!an) {
+            const std::string& sa = (ro.idx == 0) ? a.g0 : a.g1;
+            const std::string& sb = (ro.idx == 0) ? b.g0 : b.g1;
+            cmp = sa.compare(sb);
+          }
+        } else {
+          const auto& sa = a.aggs[ro.idx];
+          const auto& sb = b.aggs[ro.idx];
+          const auto kind = baggs[ro.idx].spec.kind;
+          bool a_valid = (kind == AggKind::kCountStar || kind == AggKind::kCountCol || kind == AggKind::kCountDistinct) || sa.has_val;
+          bool b_valid = (kind == AggKind::kCountStar || kind == AggKind::kCountCol || kind == AggKind::kCountDistinct) || sb.has_val;
+          if (a_valid != b_valid) {
+            cmp = a_valid ? 1 : -1;
+          } else if (a_valid) {
+            double va = agg_val_double(sa, ro.idx);
+            double vb = agg_val_double(sb, ro.idx);
+            cmp = (va < vb) ? -1 : ((va > vb) ? 1 : 0);
+          }
+        }
+        if (cmp != 0) return ro.desc ? (cmp > 0) : (cmp < 0);
+      }
+      return false;
+    });
+  } else if (plan->order_by_group && !grp_idxs.empty()) {
+    std::sort(ordered.begin(), ordered.end(), [](const OutputRow& a, const OutputRow& b) {
+      if (a.g0 != b.g0) return a.g0 < b.g0;
+      return a.g1 < b.g1;
+    });
   }
   if (plan->limit >= 0 && static_cast<size_t>(plan->limit) < ordered.size()) {
     ordered.resize(static_cast<size_t>(plan->limit));
@@ -787,32 +1189,27 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
   for (size_t r = 0; r < res->nrows; ++r) {
     // Emit group columns
     if (!grp_idxs.empty()) {
-      const std::string& k = ordered[r].first;
-      size_t start = 0;
       for (size_t gi = 0; gi < grp_idxs.size(); ++gi) {
-        size_t sep = k.find('\x1f', start);
-        std::string part = (sep == std::string::npos) ? k.substr(start) : k.substr(start, sep - start);
-        res->valids[gi][r >> 3] |= static_cast<uint8_t>(1u << (r & 7u));
-        res->str_data[gi].append(part);
+        bool is_null = (gi == 0) ? ordered[r].g0_null : ordered[r].g1_null;
+        if (!is_null) {
+          const std::string& part = (gi == 0) ? ordered[r].g0 : ordered[r].g1;
+          res->valids[gi][r >> 3] |= static_cast<uint8_t>(1u << (r & 7u));
+          res->str_data[gi].append(part);
+        }
         res->str_offs[gi][r + 1] = static_cast<int32_t>(res->str_data[gi].size());
-        start = (sep == std::string::npos) ? k.size() : (sep + 1);
       }
     }
     // Emit aggregates
     for (size_t ai = 0; ai < baggs.size(); ++ai) {
       size_t c = grp_idxs.size() + ai;
-      const auto& st = ordered[r].second[ai];
+      const auto& st = ordered[r].aggs[ai];
       const auto kind = baggs[ai].spec.kind;
-      if (kind == AggKind::kCountStar) {
+      if (kind == AggKind::kCountStar || kind == AggKind::kCountCol || kind == AggKind::kCountDistinct) {
         res->valids[c][r >> 3] |= static_cast<uint8_t>(1u << (r & 7u));
         res->i64s[c][r] = st.count;
       } else if (st.has_val) {
         res->valids[c][r >> 3] |= static_cast<uint8_t>(1u << (r & 7u));
-        double val = 0.0;
-        if (kind == AggKind::kSum || kind == AggKind::kSumRev) val = st.sum;
-        else if (kind == AggKind::kAvg) val = st.sum / static_cast<double>(st.count);
-        else if (kind == AggKind::kMin) val = st.mn;
-        else if (kind == AggKind::kMax) val = st.mx;
+        double val = agg_val_double(st, ai);
         if (res->fmts[c] == 'l') res->i64s[c][r] = static_cast<int64_t>(std::llround(val));
         else res->f64s[c][r] = val;
       }

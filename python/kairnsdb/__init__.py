@@ -10,13 +10,17 @@ Swap out:
 """
 from __future__ import annotations
 
+import os
+import re
 import sqlite3
 from typing import Any, Literal
 
 import pyarrow as pa
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["connect", "KairnConnection", "KairnCursor", "__version__"]
+
+_TABLE_REF_RE = re.compile(r"\b(?:FROM|JOIN)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?", re.IGNORECASE)
 
 
 class KairnCursor:
@@ -63,6 +67,7 @@ class KairnConnection:
         backend: Literal["datafusion", "duckdb"] = "datafusion",
         tables: list[str] | None = None,
         min_olap_rows: int = 1000,
+        lazy_sync: bool = False,
     ) -> None:
         self.db_path = db_path
         self.backend = backend
@@ -74,7 +79,17 @@ class KairnConnection:
         self._arrow_tables: dict[str, pa.Table] = {}
         self._df_ctx: Any = None
         self._duck_con: Any = None
-        self.sync(tables)
+        self._plan_cache: dict[str, Any] = {}
+        self._num_partitions: int = max(1, min(os.cpu_count() or 4, 16))
+        self._explicit_tables = tables
+        self._olap_queries: int = 0
+        self._sqlite_queries: int = 0
+        if not lazy_sync:
+            self.sync(tables)
+
+    def stats(self) -> dict[str, int]:
+        """Return routing counters for observability."""
+        return {"olap_queries": self._olap_queries, "sqlite_queries": self._sqlite_queries}
 
     def _discover_tables(self) -> list[str]:
         rows = self.sqlite.execute(
@@ -82,39 +97,87 @@ class KairnConnection:
         ).fetchall()
         return [r[0] for r in rows]
 
-    def sync(self, tables: list[str] | None = None) -> None:
-        """Mirror existing SQLite tables into decoupled in-memory Apache Arrow snapshots."""
-        target_tables = tables or self._discover_tables()
-        self._arrow_tables.clear()
-        self._table_rows.clear()
+    def _read_table_arrow(self, tbl: str) -> pa.Table:
+        """Read a SQLite table into an Arrow Table using C-level transpose and StringView."""
+        cur = self.sqlite.execute(f'SELECT * FROM "{tbl}"')
+        cols = [d[0] for d in cur.description]
+        rows = cur.fetchall()
+        self._table_rows[tbl.lower()] = len(rows)
+        if not rows:
+            return pa.table({c: pa.array([], type=pa.int64()) for c in cols})
 
-        for tbl in target_tables:
-            cur = self.sqlite.execute(f'SELECT * FROM "{tbl}"')
-            cols = [d[0] for d in cur.description]
-            rows = cur.fetchall()
-            self._table_rows[tbl.lower()] = len(rows)
-            if rows:
-                col_arrays = [pa.array([r[i] for r in rows]) for i in range(len(cols))]
-            else:
-                col_arrays = [pa.array([], type=pa.int64()) for _ in cols]
-            self._arrow_tables[tbl] = pa.table(dict(zip(cols, col_arrays)))
+        # Transpose in C via zip(*rows) — avoids O(rows * cols) Python list comprehensions
+        col_dict: dict[str, pa.Array] = {}
+        for name, col_vals in zip(cols, zip(*rows)):
+            arr = pa.array(col_vals)
+            if pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type):
+                # Utf8View (StringView) inlines <=12-byte strings (e.g., airport/tailnum codes)
+                arr = arr.cast(pa.string_view())
+            col_dict[name] = arr
+        return pa.table(col_dict)
 
+    def _register_arrow_table(self, tbl: str, atbl: pa.Table) -> None:
         if self.backend == "datafusion":
-            import datafusion
+            if self._df_ctx is None:
+                import datafusion
 
-            self._df_ctx = datafusion.SessionContext()
-            for tbl, atbl in self._arrow_tables.items():
-                self._df_ctx.register_record_batches(tbl, [atbl.to_batches()])
+                self._df_ctx = datafusion.SessionContext()
+            # Partition across CPU cores for parallel vectorized execution
+            chunk_sz = max(4096, (atbl.num_rows + self._num_partitions - 1) // self._num_partitions)
+            batches = atbl.to_batches(max_chunksize=chunk_sz) if atbl.num_rows > 0 else []
+            partitions = [[b] for b in batches] if batches else [[]]
+            if self._df_ctx.table_exist(tbl):
+                self._df_ctx.deregister_table(tbl)
+            self._df_ctx.register_record_batches(tbl, partitions)
         elif self.backend == "duckdb":
-            import duckdb
+            if self._duck_con is None:
+                import duckdb
 
-            self._duck_con = duckdb.connect()
-            for tbl, atbl in self._arrow_tables.items():
-                self._duck_con.register(tbl, atbl)
+                self._duck_con = duckdb.connect()
+            self._duck_con.register(tbl, atbl)
         else:
             raise ValueError(f"Unsupported backend: {self.backend}")
 
+    def sync(self, tables: list[str] | None = None) -> None:
+        """Mirror existing SQLite tables into decoupled, multi-partition Arrow snapshots."""
+        target_tables = tables or self._explicit_tables or self._discover_tables()
+        self._arrow_tables.clear()
+        self._table_rows.clear()
+        self._plan_cache.clear()
+        self._df_ctx = None
+        if self._duck_con is not None:
+            self._duck_con.close()
+            self._duck_con = None
+
+        for tbl in target_tables:
+            atbl = self._read_table_arrow(tbl)
+            self._arrow_tables[tbl] = atbl
+            self._register_arrow_table(tbl, atbl)
+
         self._data_version = self.sqlite.execute("PRAGMA data_version;").fetchone()[0]
+
+    def _ensure_tables_synced(self, sql: str) -> None:
+        cur_ver = self.sqlite.execute("PRAGMA data_version;").fetchone()[0]
+        if self._data_version == -1 or cur_ver != self._data_version:
+            if cur_ver != self._data_version and self._data_version != -1:
+                # External writer or commit updated the DB: invalidate stale snapshots
+                self._arrow_tables.clear()
+                self._table_rows.clear()
+                self._plan_cache.clear()
+                self._df_ctx = None
+                if self._duck_con is not None:
+                    self._duck_con.close()
+                    self._duck_con = None
+            self._data_version = cur_ver
+
+        refs = {m.group(1) for m in _TABLE_REF_RE.finditer(sql)}
+        known = {t.lower(): t for t in self._discover_tables()}
+        for ref in refs:
+            actual = known.get(ref.lower())
+            if actual and actual not in self._arrow_tables:
+                atbl = self._read_table_arrow(actual)
+                self._arrow_tables[actual] = atbl
+                self._register_arrow_table(actual, atbl)
 
     def _should_route_olap(self, sql: str) -> bool:
         s = sql.strip()
@@ -125,28 +188,33 @@ class KairnConnection:
             return False
         if "RECURSIVE" in upper or "TOTAL(" in upper or "GLOB " in upper:
             return False
-        if max(self._table_rows.values(), default=0) < self.min_olap_rows:
-            return False
         return True
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> KairnCursor:
         """Execute SQL: routes OLTP/writes to SQLite and analytical SELECTs to Plane 2 (fail-closed)."""
         if params or not self._should_route_olap(sql):
+            self._sqlite_queries += 1
             cur = self.sqlite.execute(sql, params)
             rows = cur.fetchall() if cur.description else []
             return KairnCursor(rows, cur.description)
 
-        cur_ver = self.sqlite.execute("PRAGMA data_version;").fetchone()[0]
-        if cur_ver != self._data_version:
-            self.sync()
+        self._ensure_tables_synced(sql)
+        if max(self._table_rows.values(), default=0) < self.min_olap_rows:
+            self._sqlite_queries += 1
+            cur = self.sqlite.execute(sql)
+            rows = cur.fetchall() if cur.description else []
+            return KairnCursor(rows, cur.description)
 
         try:
             if self.backend == "datafusion":
-                from datafusion import substrait as df_substrait
+                lp = self._plan_cache.get(sql)
+                if lp is None:
+                    from datafusion import substrait as df_substrait
 
-                plan_bytes = df_substrait.Serde.serialize_bytes(sql, self._df_ctx)
-                deser = df_substrait.Serde.deserialize_bytes(plan_bytes)
-                lp = df_substrait.Consumer.from_substrait_plan(self._df_ctx, deser)
+                    plan_bytes = df_substrait.Serde.serialize_bytes(sql, self._df_ctx)
+                    deser = df_substrait.Serde.deserialize_bytes(plan_bytes)
+                    lp = df_substrait.Consumer.from_substrait_plan(self._df_ctx, deser)
+                    self._plan_cache[sql] = lp
                 tbl = self._df_ctx.create_dataframe_from_logical_plan(lp).to_arrow_table()
                 desc = [(c, None, None, None, None, None, None) for c in tbl.column_names]
                 rows = (
@@ -154,11 +222,14 @@ class KairnConnection:
                     if tbl.num_rows > 0
                     else []
                 )
+                self._olap_queries += 1
                 return KairnCursor(rows, desc)
             else:
                 cur = self._duck_con.execute(sql)
+                self._olap_queries += 1
                 return KairnCursor(cur.fetchall(), cur.description)
         except Exception:
+            self._sqlite_queries += 1
             cur = self.sqlite.execute(sql)
             rows = cur.fetchall() if cur.description else []
             return KairnCursor(rows, cur.description)
@@ -171,7 +242,8 @@ class KairnConnection:
 
     def commit(self) -> None:
         self.sqlite.commit()
-        self.sync()
+        if self._arrow_tables:
+            self.sync(list(self._arrow_tables.keys()))
 
     def rollback(self) -> None:
         self.sqlite.rollback()
@@ -179,6 +251,7 @@ class KairnConnection:
     def close(self) -> None:
         if self._duck_con is not None:
             self._duck_con.close()
+            self._duck_con = None
         self.sqlite.close()
 
     def __enter__(self) -> "KairnConnection":
@@ -193,6 +266,7 @@ def connect(
     backend: Literal["datafusion", "duckdb"] = "datafusion",
     tables: list[str] | None = None,
     min_olap_rows: int = 1000,
+    lazy_sync: bool = False,
 ) -> KairnConnection:
     """Open an existing SQLite database with KairnsDB analytical acceleration."""
     return KairnConnection(
@@ -200,4 +274,5 @@ def connect(
         backend=backend,
         tables=tables,
         min_olap_rows=min_olap_rows,
+        lazy_sync=lazy_sync,
     )
