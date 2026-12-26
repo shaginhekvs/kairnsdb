@@ -80,22 +80,51 @@ class KairnConnection:
         self._df_ctx: Any = None
         self._duck_con: Any = None
         self._plan_cache: dict[str, Any] = {}
+        self._eqp_cache: dict[str, bool] = {}
+        self._unsafe_tables: set[str] = set()
         self._num_partitions: int = max(1, min(os.cpu_count() or 4, 16))
         self._explicit_tables = tables
         self._olap_queries: int = 0
         self._sqlite_queries: int = 0
+        self._eqp_fast_paths: int = 0
         if not lazy_sync:
             self.sync(tables)
 
     def stats(self) -> dict[str, int]:
         """Return routing counters for observability."""
-        return {"olap_queries": self._olap_queries, "sqlite_queries": self._sqlite_queries}
+        return {
+            "olap_queries": self._olap_queries,
+            "sqlite_queries": self._sqlite_queries,
+            "sqlite_index_fast_paths": self._eqp_fast_paths,
+        }
 
     def _discover_tables(self) -> list[str]:
         rows = self.sqlite.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
-        return [r[0] for r in rows]
+        safe_tables: list[str] = []
+        vtab_prefixes: list[str] = []
+        self._unsafe_tables.clear()
+        for name, ddl in rows:
+            ddl_u = (ddl or "").upper()
+            if ddl_u.lstrip().startswith("CREATE VIRTUAL TABLE"):
+                self._unsafe_tables.add(name.lower())
+                vtab_prefixes.append(name.lower() + "_")
+        for name, ddl in rows:
+            lname = name.lower()
+            if lname in self._unsafe_tables or any(lname.startswith(p) for p in vtab_prefixes):
+                self._unsafe_tables.add(lname)
+                continue
+            ddl_u = (ddl or "").upper()
+            if (
+                "WITHOUT ROWID" in ddl_u
+                or "COLLATE NOCASE" in ddl_u
+                or "COLLATE RTRIM" in ddl_u
+            ):
+                self._unsafe_tables.add(lname)
+                continue
+            safe_tables.append(name)
+        return safe_tables
 
     def _read_table_arrow(self, tbl: str) -> pa.Table:
         """Read a SQLite table into an Arrow Table using C-level transpose and StringView."""
@@ -123,9 +152,16 @@ class KairnConnection:
 
                 self._df_ctx = datafusion.SessionContext()
             # Partition across CPU cores for parallel vectorized execution
-            chunk_sz = max(4096, (atbl.num_rows + self._num_partitions - 1) // self._num_partitions)
-            batches = atbl.to_batches(max_chunksize=chunk_sz) if atbl.num_rows > 0 else []
-            partitions = [[b] for b in batches] if batches else [[]]
+            if atbl.num_rows > 0:
+                chunk_sz = max(4096, (atbl.num_rows + self._num_partitions - 1) // self._num_partitions)
+                batches = atbl.to_batches(max_chunksize=chunk_sz)
+                partitions = [[b] for b in batches]
+            else:
+                empty_batch = pa.RecordBatch.from_arrays(
+                    [pa.array([], type=f.type) for f in atbl.schema],
+                    schema=atbl.schema,
+                )
+                partitions = [[empty_batch]]
             if self._df_ctx.table_exist(tbl):
                 self._df_ctx.deregister_table(tbl)
             self._df_ctx.register_record_batches(tbl, partitions)
@@ -144,6 +180,7 @@ class KairnConnection:
         self._arrow_tables.clear()
         self._table_rows.clear()
         self._plan_cache.clear()
+        self._eqp_cache.clear()
         self._df_ctx = None
         if self._duck_con is not None:
             self._duck_con.close()
@@ -153,6 +190,18 @@ class KairnConnection:
             atbl = self._read_table_arrow(tbl)
             self._arrow_tables[tbl] = atbl
             self._register_arrow_table(tbl, atbl)
+
+        # Register SQL views in Plane 2 so analytical queries over VIEWs also accelerate (fail-closed)
+        for vname, vddl in self.sqlite.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='view' AND sql IS NOT NULL"
+        ).fetchall():
+            try:
+                if self.backend == "datafusion" and self._df_ctx is not None:
+                    self._df_ctx.sql(vddl).collect()
+                elif self.backend == "duckdb" and self._duck_con is not None:
+                    self._duck_con.execute(vddl)
+            except Exception:
+                pass
 
         self._data_version = self.sqlite.execute("PRAGMA data_version;").fetchone()[0]
 
@@ -164,6 +213,7 @@ class KairnConnection:
                 self._arrow_tables.clear()
                 self._table_rows.clear()
                 self._plan_cache.clear()
+                self._eqp_cache.clear()
                 self._df_ctx = None
                 if self._duck_con is not None:
                     self._duck_con.close()
@@ -179,6 +229,22 @@ class KairnConnection:
                 self._arrow_tables[actual] = atbl
                 self._register_arrow_table(actual, atbl)
 
+    def _is_sqlite_index_fast_path(self, sql: str) -> bool:
+        """Use SQLite EXPLAIN QUERY PLAN to keep O(log N) B-tree SEARCH fast-paths on SQLite."""
+        cached = self._eqp_cache.get(sql)
+        if cached is not None:
+            return cached
+        try:
+            plan_rows = self.sqlite.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+        except Exception:
+            self._eqp_cache[sql] = False
+            return False
+        has_search = any("SEARCH " in str(r[3]) for r in plan_rows)
+        has_scan = any("SCAN " in str(r[3]) for r in plan_rows)
+        fast = has_search and not has_scan
+        self._eqp_cache[sql] = fast
+        return fast
+
     def _should_route_olap(self, sql: str) -> bool:
         s = sql.strip()
         upper = s.upper()
@@ -186,7 +252,23 @@ class KairnConnection:
             return False
         if self.sqlite.in_transaction:
             return False
-        if "RECURSIVE" in upper or "TOTAL(" in upper or "GLOB " in upper:
+        for kw in (
+            "RECURSIVE",
+            "TOTAL(",
+            "GLOB ",
+            "REGEXP ",
+            "COLLATE ",
+            " MATCH ",
+            "JSON_",
+            "->",
+            "SQLITE_MASTER",
+            "SQLITE_SCHEMA",
+            "SQLITE_TEMP_MASTER",
+        ):
+            if kw in upper:
+                return False
+        refs = {m.group(1).lower() for m in _TABLE_REF_RE.finditer(sql)}
+        if refs & self._unsafe_tables:
             return False
         return True
 
@@ -195,6 +277,13 @@ class KairnConnection:
         if params or not self._should_route_olap(sql):
             self._sqlite_queries += 1
             cur = self.sqlite.execute(sql, params)
+            rows = cur.fetchall() if cur.description else []
+            return KairnCursor(rows, cur.description)
+
+        if self._is_sqlite_index_fast_path(sql):
+            self._sqlite_queries += 1
+            self._eqp_fast_paths += 1
+            cur = self.sqlite.execute(sql)
             rows = cur.fetchall() if cur.description else []
             return KairnCursor(rows, cur.description)
 

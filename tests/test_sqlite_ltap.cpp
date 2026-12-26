@@ -523,6 +523,130 @@ void test_route_report_count_distinct_and_null_parity(const std::string& build_d
   std::filesystem::remove(db_path + "-shm");
 }
 
+void test_all_sqlite_features_and_eqp_index_guard(const std::string& build_dir) {
+  std::string db_path = "/tmp/test_ltap_all_features.db";
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+
+  sqlite3* raw = nullptr;
+  CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+  CHECK(sqlite3_exec(raw, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr) == SQLITE_OK);
+  CHECK(sqlite3_exec(raw,
+                     "CREATE TABLE items ("
+                     "id INTEGER PRIMARY KEY, "
+                     "code TEXT UNIQUE NOT NULL, "
+                     "grp TEXT NOT NULL, "
+                     "val REAL, "
+                     "val_stored REAL GENERATED ALWAYS AS (val * 2.0) STORED, "
+                     "val_virtual REAL GENERATED ALWAYS AS (val + 10.0) VIRTUAL, "
+                     "meta TEXT NOT NULL DEFAULT '{\"k\":1}');"
+                     "CREATE INDEX idx_val ON items(val);"
+                     "CREATE INDEX idx_partial ON items(val) WHERE val > 95.0;"
+                     "CREATE INDEX idx_expr ON items(lower(code));"
+                     "CREATE INDEX idx_cover ON items(grp, val);"
+                     "CREATE TABLE nocase_t (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, n INTEGER);"
+                     "CREATE TABLE wor_t (k TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID;"
+                     "CREATE VIRTUAL TABLE docs_fts USING fts5(body);",
+                     nullptr, nullptr, nullptr) == SQLITE_OK);
+  CHECK(sqlite3_exec(raw, "BEGIN;", nullptr, nullptr, nullptr) == SQLITE_OK);
+  sqlite3_stmt* ins = nullptr;
+  CHECK(sqlite3_prepare_v2(raw, "INSERT INTO items(id, code, grp, val) VALUES (?, ?, ?, ?);", -1, &ins, nullptr) == SQLITE_OK);
+  const char* grps[] = {"A", "B", "C", "D"};
+  for (int i = 1; i <= 3000; ++i) {
+    sqlite3_reset(ins);
+    sqlite3_bind_int64(ins, 1, i);
+    std::string code = "CODE-" + std::to_string(i);
+    sqlite3_bind_text(ins, 2, code.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 3, grps[i % 4], -1, SQLITE_STATIC);
+    if (i % 30 == 0) sqlite3_bind_null(ins, 4);
+    else sqlite3_bind_double(ins, 4, static_cast<double>(i % 100));
+    CHECK(sqlite3_step(ins) == SQLITE_DONE);
+  }
+  sqlite3_finalize(ins);
+  CHECK(sqlite3_exec(raw,
+                     "INSERT INTO nocase_t VALUES (1, 'Alpha', 10), (2, 'ALPHA', 20);"
+                     "INSERT INTO wor_t VALUES ('a', 1), ('b', 2);"
+                     "INSERT INTO docs_fts VALUES ('kairnsdb sqlite index acceleration');",
+                     nullptr, nullptr, nullptr) == SQLITE_OK);
+  CHECK(sqlite3_exec(raw, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK);
+  sqlite3_close(raw);
+
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig rcfg;
+  rcfg.min_rows_for_olap = 1000;
+  LtapConnection conn(db_path, store, rcfg);
+  CHECK(conn.open() == SQLITE_OK);
+  std::string err;
+  CHECK(conn.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+  CHECK(conn.sync_existing_tables() == SQLITE_OK);
+
+  // 1. Selective index fast-paths MUST stay on SQLite (kSqliteIndexFastPath, 0 regressions!)
+  {
+    auto s_pk = conn.prepare("SELECT count(*) FROM items WHERE id = 42;");
+    CHECK(!s_pk->routed_to_olap());
+    CHECK(s_pk->fallback_reason() == FallbackReason::kSqliteIndexFastPath);
+    CHECK(s_pk->step() == SQLITE_ROW && s_pk->column_int64(0) == 1);
+
+    auto s_partial = conn.prepare("SELECT count(*) FROM items WHERE val > 95.0;");
+    CHECK(!s_partial->routed_to_olap());
+    CHECK(s_partial->fallback_reason() == FallbackReason::kSqliteIndexFastPath);
+    CHECK(s_partial->step() == SQLITE_ROW && s_partial->column_int64(0) > 0);
+
+    auto s_expr = conn.prepare("SELECT count(*) FROM items WHERE lower(code) = 'code-42';");
+    CHECK(!s_expr->routed_to_olap());
+    CHECK(s_expr->fallback_reason() == FallbackReason::kSqliteIndexFastPath);
+    CHECK(s_expr->step() == SQLITE_ROW && s_expr->column_int64(0) == 1);
+
+    auto s_min = conn.prepare("SELECT min(val) FROM items;");
+    CHECK(!s_min->routed_to_olap());
+    CHECK(s_min->fallback_reason() == FallbackReason::kSqliteIndexFastPath);
+    CHECK(s_min->step() == SQLITE_ROW);
+  }
+
+  // 2. Full-table / covering-index GROUP BY & generated columns MUST accelerate on Plane 2!
+  {
+    auto s_gen = conn.prepare("SELECT grp, count(*), sum(val_stored), sum(val_virtual) FROM items GROUP BY grp ORDER BY grp;");
+    CHECK(s_gen->routed_to_olap());
+    int nrows = 0;
+    while (s_gen->step() == SQLITE_ROW) {
+      ++nrows;
+      CHECK(s_gen->column_int64(1) == 750);
+      CHECK(s_gen->column_double(2) > 0.0);
+      CHECK(s_gen->column_double(3) > 0.0);
+    }
+    CHECK(nrows == 4);
+  }
+
+  // 3. COLLATE NOCASE, WITHOUT ROWID, JSON1, FTS5 MUST fail-closed cleanly with exact SQLite results!
+  {
+    auto s_nc = conn.prepare("SELECT count(*), sum(n) FROM nocase_t WHERE name = 'alpha';");
+    CHECK(!s_nc->routed_to_olap());
+    CHECK(s_nc->fallback_reason() == FallbackReason::kCustomCollationUnsafe);
+    CHECK(s_nc->step() == SQLITE_ROW && s_nc->column_int64(0) == 2 && s_nc->column_int64(1) == 30);
+
+    auto s_wor = conn.prepare("SELECT count(*) FROM wor_t;");
+    CHECK(!s_wor->routed_to_olap());
+    CHECK(s_wor->fallback_reason() == FallbackReason::kWithoutRowidTable);
+    CHECK(s_wor->step() == SQLITE_ROW && s_wor->column_int64(0) == 2);
+
+    auto s_json = conn.prepare("SELECT count(*) FROM items WHERE json_extract(meta, '$.k') = 1;");
+    CHECK(!s_json->routed_to_olap());
+    CHECK(s_json->fallback_reason() == FallbackReason::kUnsupportedSqlConstruct);
+    CHECK(s_json->step() == SQLITE_ROW && s_json->column_int64(0) == 3000);
+
+    auto s_fts = conn.prepare("SELECT count(*) FROM docs_fts WHERE docs_fts MATCH 'kairnsdb';");
+    CHECK(!s_fts->routed_to_olap());
+    CHECK(s_fts->fallback_reason() == FallbackReason::kUnsupportedSqlConstruct);
+    CHECK(s_fts->step() == SQLITE_ROW && s_fts->column_int64(0) == 1);
+  }
+
+  conn.close();
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_memory_pool_and_bump_arena();
@@ -537,6 +661,7 @@ int main(int argc, char** argv) {
     test_end_to_end_plugin_swap(df_plugin, "datafusion");
   }
   test_route_report_count_distinct_and_null_parity(build_dir);
+  test_all_sqlite_features_and_eqp_index_guard(build_dir);
   test_metal_uma_zero_copy_vs_neon_simd();
   std::cout << "ALL TESTS PASSED (" << g_pass << " assertions)\n";
   return 0;

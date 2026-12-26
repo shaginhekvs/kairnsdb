@@ -21,6 +21,8 @@ const char* fallback_reason_str(FallbackReason r) {
     case FallbackReason::kBareGroupByColumn: return "BARE_GROUP_BY_COLUMN";
     case FallbackReason::kBindTypeDrift: return "BIND_TYPE_DRIFT";
     case FallbackReason::kBackendLacksCapability: return "BACKEND_LACKS_CAPABILITY";
+    case FallbackReason::kSqliteIndexFastPath: return "SQLITE_INDEX_FAST_PATH";
+    case FallbackReason::kCustomCollationUnsafe: return "CUSTOM_COLLATION_UNSAFE";
   }
   return "UNKNOWN";
 }
@@ -118,10 +120,15 @@ RouteResult QueryRouter::route(const std::string& sql,
     return res;
   }
 
-  // Guard 4: Fail-closed on unsupported SQLite constructs (recursive CTE, custom PRAGMA, sqlite_master, GLOB, REGEXP)
+  // Guard 4: Fail-closed on unsupported SQLite constructs (recursive CTE, custom PRAGMA,
+  // sqlite_master, GLOB, REGEXP, COLLATE, FTS5 MATCH, JSON1 functions/operators)
   if (contains_word(upper, "RECURSIVE") || contains_word(upper, "SQLITE_MASTER") ||
-      contains_word(upper, "SQLITE_SCHEMA") || contains_word(upper, "GLOB") ||
-      contains_word(upper, "REGEXP") || contains_word(upper, "TOTAL(")) {
+      contains_word(upper, "SQLITE_SCHEMA") || contains_word(upper, "SQLITE_TEMP_MASTER") ||
+      contains_word(upper, "GLOB") || contains_word(upper, "REGEXP") ||
+      contains_word(upper, "COLLATE") || contains_word(upper, "MATCH") ||
+      upper.find("TOTAL(") != std::string::npos ||
+      upper.find("JSON_") != std::string::npos ||
+      upper.find("->") != std::string::npos) {
     res.reason = FallbackReason::kUnsupportedSqlConstruct;
     return res;
   }
@@ -150,6 +157,11 @@ RouteResult QueryRouter::route(const std::string& sql,
     // Guard 7 (Saboteur #3): WITHOUT ROWID tables are excluded from LTAP
     if (snap.schema.without_rowid) {
       res.reason = FallbackReason::kWithoutRowidTable;
+      return res;
+    }
+    // Guard 7b: Tables with custom collations (NOCASE/RTRIM) fail-closed to SQLite
+    if (snap.schema.has_custom_collation) {
+      res.reason = FallbackReason::kCustomCollationUnsafe;
       return res;
     }
     // Guard 8 (3-Tier Dynamic Typing): Every column in referenced tables must pass static-type soundness

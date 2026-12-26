@@ -26,6 +26,8 @@ enum class FallbackReason : uint8_t {
   kBareGroupByColumn = 9,
   kBindTypeDrift = 10,
   kBackendLacksCapability = 11,
+  kSqliteIndexFastPath = 12,
+  kCustomCollationUnsafe = 13,
 };
 
 struct RouteResult {
@@ -40,6 +42,7 @@ struct RouterConfig {
   size_t min_rows_for_olap = 1000;  // Configurable; empirically calibrated (E12 tiny queries stay in SQLite)
   bool allow_like_ascii = true;
   bool strict_ryow = false;         // PRAGMA ltap_sync='strict'
+  bool enable_eqp_index_guard = true;  // Keep SQLite B-tree SEARCH fast-paths on SQLite (0 index regressions)
 };
 
 // Classifies SQLite SQL statements and enforces all 10 adversarial safety/semantic guardrails

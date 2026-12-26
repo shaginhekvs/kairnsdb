@@ -101,6 +101,7 @@ struct TableSchema {
   std::string name;
   bool without_rowid = false;
   bool is_strict = false;
+  bool has_custom_collation = false;
   std::vector<ColumnSchema> columns;
 };
 

@@ -14,83 +14,83 @@
   "query": "SELECT origin, dest,\n       count(*) AS scheduled,\n       count(arr_delay) AS observed,\n       count(DISTINCT tailnum) AS aircraft,\n       sum(CASE WHEN arr_delay >= 15 THEN 1 ELSE 0 END) AS late\nFROM flights\nGROUP BY origin, dest\nORDER BY scheduled DESC, origin, dest;",
   "benchmarks": {
     "sqlite_no_index": {
-      "median_ms": 322.988,
+      "median_ms": 308.121,
       "runs_ms": [
-        306.1,
-        322.988,
-        320.407,
-        338.03,
-        334.819,
-        331.72,
-        308.617
+        294.902,
+        289.161,
+        291.437,
+        308.121,
+        371.606,
+        329.36,
+        308.339
       ]
     },
     "sqlite_route_index": {
-      "median_ms": 472.882,
+      "median_ms": 410.16,
       "runs_ms": [
-        860.276,
-        472.882,
-        519.614,
-        449.636,
-        445.136,
-        452.821,
-        490.249
+        429.218,
+        408.882,
+        411.115,
+        407.956,
+        609.709,
+        402.318,
+        410.16
       ]
     },
     "sqlite_covering_index": {
-      "median_ms": 57.866,
+      "median_ms": 52.81,
       "runs_ms": [
-        57.21,
-        58.585,
-        57.866,
-        52.036,
-        53.33,
-        57.873,
-        61.239
+        54.756,
+        51.288,
+        53.677,
+        54.375,
+        49.657,
+        52.81,
+        50.973
       ]
     },
     "kairnsdb_python_datafusion": {
-      "median_ms": 7.168,
-      "sync_ms": 1556.36,
+      "median_ms": 5.91,
+      "sync_ms": 1449.52,
       "runs_ms": [
-        7.24,
-        6.763,
-        8.554,
-        6.806,
-        6.86,
-        9.703,
-        7.168
+        5.991,
+        6.31,
+        5.859,
+        5.91,
+        5.925,
+        5.592,
+        5.839
       ],
       "routed_to_plane2": true
     },
     "kairnsdb_python_duckdb": {
-      "median_ms": 17.73,
-      "sync_ms": 1603.64,
+      "median_ms": 18.277,
+      "sync_ms": 1773.16,
       "runs_ms": [
-        18.366,
-        17.73,
-        17.17,
-        18.4,
-        17.426,
-        17.627,
-        17.795
+        17.909,
+        17.907,
+        18.692,
+        18.88,
+        18.277,
+        18.232,
+        21.941
       ],
       "routed_to_plane2": true
     },
     "kairnsdb_native_micro_simd": {
-      "median_ms": 19.642,
+      "median_ms": 17.934,
       "routed_to_plane2": true,
-      "plane1_sync_ms": 806.42
+      "plane1_sync_ms": 804.67
     },
     "kairnsdb_native_datafusion": {
-      "median_ms": 17.147,
+      "median_ms": 10.034,
       "routed_to_plane2": true,
-      "plane1_sync_ms": 806.42
+      "plane1_sync_ms": 804.67
     },
     "kairnsdb_native_duckdb": {
-      "median_ms": 41.047,
+      "median_ms": 39.985,
       "routed_to_plane2": true,
-      "plane1_sync_ms": 806.42
+      "plane1_sync_ms": 804.67
     }
   }
 }

@@ -1,0 +1,181 @@
+{
+  "sqlite_version": "3.55.0",
+  "n_events": 200000,
+  "workloads": {
+    "F01_pk_point_lookup": {
+      "kind": "index_fast_path",
+      "sqlite_ms": 0.003,
+      "kairnsdb_df_ms": 0.008,
+      "kairnsdb_dk_ms": 0.006,
+      "df_speedup": 0.43,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F02_pk_small_range": {
+      "kind": "index_fast_path",
+      "sqlite_ms": 0.011,
+      "kairnsdb_df_ms": 0.014,
+      "kairnsdb_dk_ms": 0.014,
+      "df_speedup": 0.79,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F03_unique_idx_lookup": {
+      "kind": "index_fast_path",
+      "sqlite_ms": 0.003,
+      "kairnsdb_df_ms": 0.006,
+      "kairnsdb_dk_ms": 0.006,
+      "df_speedup": 0.51,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F04_partial_idx_seek": {
+      "kind": "index_fast_path",
+      "sqlite_ms": 0.066,
+      "kairnsdb_df_ms": 0.069,
+      "kairnsdb_dk_ms": 0.066,
+      "df_speedup": 0.95,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F05_expr_idx_seek": {
+      "kind": "index_fast_path",
+      "sqlite_ms": 0.003,
+      "kairnsdb_df_ms": 0.006,
+      "kairnsdb_dk_ms": 0.006,
+      "df_speedup": 0.52,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F06_indexed_minmax_probe": {
+      "kind": "index_fast_path",
+      "sqlite_ms": 0.003,
+      "kairnsdb_df_ms": 0.005,
+      "kairnsdb_dk_ms": 0.005,
+      "df_speedup": 0.54,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F07_covering_idx_groupby": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 27.97,
+      "kairnsdb_df_ms": 3.259,
+      "kairnsdb_dk_ms": 11.125,
+      "df_speedup": 8.58,
+      "routed_to_plane2": true,
+      "rows": 40
+    },
+    "F08_full_table_agg": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 18.004,
+      "kairnsdb_df_ms": 1.002,
+      "kairnsdb_dk_ms": 2.076,
+      "df_speedup": 17.97,
+      "routed_to_plane2": true,
+      "rows": 1
+    },
+    "F09_strict_table_olap": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 3.822,
+      "kairnsdb_df_ms": 0.966,
+      "kairnsdb_dk_ms": 1.044,
+      "df_speedup": 3.96,
+      "routed_to_plane2": true,
+      "rows": 24
+    },
+    "F10_generated_cols_olap": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 222.939,
+      "kairnsdb_df_ms": 1.347,
+      "kairnsdb_dk_ms": 4.318,
+      "df_speedup": 165.49,
+      "routed_to_plane2": true,
+      "rows": 5
+    },
+    "F11_fk_join_olap": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 98.789,
+      "kairnsdb_df_ms": 2.894,
+      "kairnsdb_dk_ms": 8.207,
+      "df_speedup": 34.13,
+      "routed_to_plane2": true,
+      "rows": 15
+    },
+    "F12_window_fn_olap": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 12.847,
+      "kairnsdb_df_ms": 1.686,
+      "kairnsdb_dk_ms": 6.045,
+      "df_speedup": 7.62,
+      "routed_to_plane2": true,
+      "rows": 40
+    },
+    "F13_cte_olap": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 12.547,
+      "kairnsdb_df_ms": 2.237,
+      "kairnsdb_dk_ms": 4.981,
+      "df_speedup": 5.61,
+      "routed_to_plane2": true,
+      "rows": 5
+    },
+    "F14_without_rowid": {
+      "kind": "fail_closed_parity",
+      "sqlite_ms": 0.058,
+      "kairnsdb_df_ms": 0.06,
+      "kairnsdb_dk_ms": 0.06,
+      "df_speedup": 0.96,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F15_collate_nocase": {
+      "kind": "fail_closed_parity",
+      "sqlite_ms": 0.119,
+      "kairnsdb_df_ms": 0.123,
+      "kairnsdb_dk_ms": 0.122,
+      "df_speedup": 0.97,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F16_json1_extract": {
+      "kind": "fail_closed_parity",
+      "sqlite_ms": 2.218,
+      "kairnsdb_df_ms": 2.144,
+      "kairnsdb_dk_ms": 2.094,
+      "df_speedup": 1.03,
+      "routed_to_plane2": false,
+      "rows": 5
+    },
+    "F17_fts5_match": {
+      "kind": "fail_closed_parity",
+      "sqlite_ms": 0.045,
+      "kairnsdb_df_ms": 0.086,
+      "kairnsdb_dk_ms": 0.046,
+      "df_speedup": 0.53,
+      "routed_to_plane2": false,
+      "rows": 1
+    },
+    "F18_sql_view": {
+      "kind": "olap_accelerated",
+      "sqlite_ms": 13.616,
+      "kairnsdb_df_ms": 1.191,
+      "kairnsdb_dk_ms": 3.992,
+      "df_speedup": 11.43,
+      "routed_to_plane2": true,
+      "rows": 5
+    }
+  },
+  "regressions": [],
+  "oltp_write_amplification": {
+    "sqlite_4_covering_indexes": {
+      "insert_20k_ms": 67.18,
+      "db_size_kb": 1968.0
+    },
+    "kairnsdb_zero_analytical_indexes": {
+      "insert_20k_ms": 13.68,
+      "db_size_kb": 420.0
+    },
+    "write_speedup": 4.91,
+    "size_reduction_x": 4.69
+  }
+}
