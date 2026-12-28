@@ -122,6 +122,8 @@ class LtapStmt {
 
   // Plane 2 execution handles
   void* compiled_plan_ = nullptr;
+  std::shared_ptr<const Manifest> pinned_manifest_;
+  SnapshotToken snapshot_{};
   ArrowArrayStream stream_{};
   bool stream_active_ = false;
   ArrowSchema schema_{};

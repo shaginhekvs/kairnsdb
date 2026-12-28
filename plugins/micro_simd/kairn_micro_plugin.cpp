@@ -877,7 +877,13 @@ int micro_execute(void* engine_ptr, void* plan_ptr, const SnapshotToken* snap,
   while (true) {
     if (plan->cancelled.load(std::memory_order_acquire)) break;
     ArrowArray batch{};
-    if (in.get_next(&in, &batch) != 0 || !batch.release) break;
+    if (in.get_next(&in, &batch) != 0) {
+      if (sc.release) sc.release(&sc);
+      if (in.release) in.release(&in);
+      if (err_msg) *err_msg = dup_cstr("input stream read failed");
+      return -1;
+    }
+    if (!batch.release) break;
 
     const int64_t n = batch.length;
     auto* sel = static_cast<uint32_t*>(arena.allocate(static_cast<size_t>(n) * sizeof(uint32_t), 64));

@@ -647,8 +647,198 @@ void test_all_sqlite_features_and_eqp_index_guard(const std::string& build_dir) 
   std::filesystem::remove(db_path + "-shm");
 }
 
+static uint64_t apply(LtapStore& store, std::vector<RowDelta> deltas) {
+  CommittedBatch batch{};
+  batch.deltas = std::move(deltas);
+  auto lsn = store.enqueue_committed_batch(std::move(batch));
+  CHECK(store.wait_for_lsn(lsn, 5000));
+  return lsn;
+}
+
+void test_micro_sliced_groups(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  TableSchema t;
+  t.name = "items";
+  t.columns = {{"label", ValueType::kText}, {"qty", ValueType::kInt64}};
+  store->register_table(t);
+  std::vector<int64_t> ids;
+  std::vector<std::vector<RowValue>> rows;
+  for (int i = 0; i < 2048; ++i) {
+    ids.push_back(i);
+    rows.push_back({RowValue::make_text(std::to_string(i)), RowValue::make_int(i)});
+  }
+  store->ingest_initial_rows("items", ids, rows);
+  apply(*store, {{"items", 10, 0, DeltaOp::kDelete, {}},
+                 {"items", 1024, 0, DeltaOp::kDelete, {}}});
+
+  LtapConnection db(":memory:", store);
+  CHECK(db.open() == SQLITE_OK);
+  std::string err;
+  CHECK(db.load_plugin(build_dir + "/libkairn_micro.dylib", "{}", err));
+  auto count = db.prepare("SELECT COUNT(DISTINCT label), COUNT(DISTINCT qty) FROM items");
+  CHECK(count->routed_to_olap() && count->step() == SQLITE_ROW);
+  CHECK(count->column_int64(0) == 2046 && count->column_int64(1) == 2046);
+  CHECK(count->step() == SQLITE_DONE);
+  auto groups = db.prepare("SELECT label, SUM(qty) FROM items GROUP BY label ORDER BY label ASC");
+  CHECK(groups->routed_to_olap());
+  int n = 0, rc;
+  while ((rc = groups->step()) == SQLITE_ROW) {
+    auto id = std::stoi(reinterpret_cast<const char*>(groups->column_text(0)));
+    CHECK(id != 10 && id != 1024 && groups->column_int64(1) == id);
+    ++n;
+  }
+  CHECK(rc == SQLITE_DONE && n == 2046);
+
+  // Unsupported expressions must fail at compile time, before opening a scan.
+  auto* plugin = db.plugin();
+  for (auto sql : {"DELETE FROM items", "SELECT DISTINCT label FROM items", "SELECT COUNT(*)",
+                   "SELECT COUNT(*) FROM items GROUP BY label, qty, rowid",
+                   "SELECT COUNT(*) FROM items ORDER BY lower(label)",
+                   "SELECT COUNT(*) FROM items WHERE qty LIKE '1%'",
+                   "SELECT COUNT(*) FROM items WHERE qty > label",
+                   "SELECT COUNT(DISTINCT qty + 1) FROM items",
+                   "SELECT COUNT(qty + 1) FROM items", "SELECT label FROM items",
+                   "SELECT label FROM items GROUP BY label"}) {
+    void* plan = nullptr;
+    char* msg = nullptr;
+    CHECK(plugin->vtable.compile_sql(plugin->engine, sql, &plan, &msg) != 0);
+    CHECK(!plan && msg);
+    plugin->vtable.free_error(plugin->engine, msg);
+  }
+}
+
+void test_visible_rows(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  TableSchema ts;
+  ts.name = "orders";
+  ts.columns = {{"country", ValueType::kText}, {"amount", ValueType::kInt64}};
+  store->register_table(ts);
+  auto india = [](int x) {
+    return std::vector<RowValue>{RowValue::make_text("India"), RowValue::make_int(x)};
+  };
+  std::vector<int64_t> ids{101, 102, 103};
+  std::vector<std::vector<RowValue>> rows{
+      india(100), {RowValue::make_text("Spain"), RowValue::make_int(200)}, india(300)};
+  for (int i = 0; i < 1000; ++i) {
+    ids.push_back(104 + i);
+    rows.push_back({RowValue::make_text("Spain"), RowValue::make_int(0)});
+  }
+  store->ingest_initial_rows("orders", ids, rows);
+  auto verify = [&](int expected, int count) {
+    CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == size_t(count));
+    for (auto plugin : {"/libkairn_micro.dylib", "/libltap_duckdb.dylib"}) {
+      LtapConnection conn(":memory:", store);
+      CHECK(conn.open() == SQLITE_OK);
+      std::string err;
+      CHECK(conn.load_plugin(build_dir + plugin, "{}", err));
+      auto q = conn.prepare("SELECT country, SUM(amount), COUNT(*) FROM orders GROUP BY country");
+      CHECK(q->routed_to_olap());
+      int groups = 0, n = 0, rc;
+      while ((rc = q->step()) == SQLITE_ROW) {
+        std::string key(reinterpret_cast<const char*>(q->column_text(0)));
+        CHECK(key == "India" || key == "Spain");
+        CHECK(q->column_int64(1) == (key == "India" ? expected : 200));
+        n += q->column_int64(2);
+        ++groups;
+      }
+      CHECK(rc == SQLITE_DONE && groups == 2 && n == count);
+    }
+  };
+  verify(400, 1003);
+  apply(*store, {{"orders", 101, 101, DeltaOp::kUpdate, india(500)}});
+  verify(800, 1003);
+  store->compact_now("orders");
+  verify(800, 1003);
+  apply(*store, {{"orders", 101, 101, DeltaOp::kUpdate, india(600)}});
+  apply(*store, {{"orders", 101, 101, DeltaOp::kUpdate, india(700)}});
+  verify(1000, 1003);
+  apply(*store, {{"orders", 101, 0, DeltaOp::kDelete, {}}});
+  verify(300, 1002);
+  apply(*store, {{"orders", 0, 101, DeltaOp::kInsert, india(100)}});
+  verify(400, 1003);
+
+  // A gap in a nullable column must preserve the bitmap's original bit offsets.
+  ts.name = "nullable";
+  ts.columns = {{"n", ValueType::kInt64}};
+  store->register_table(ts);
+  store->ingest_initial_rows("nullable", {1,2,3,4,5},
+      {{RowValue::make_null()}, {RowValue::make_int(2)}, {RowValue::make_int(3)},
+       {RowValue::make_null()}, {RowValue::make_int(5)}}, store->applied_lsn());
+  auto lsn = apply(*store, {{"nullable",2,0,DeltaOp::kDelete,{}},
+                            {"nullable",3,0,DeltaOp::kDelete,{}}});
+  ArrowArrayStream stream{};
+  CHECK(store->export_table_arrow_stream("nullable", lsn, &stream) == 0);
+  ArrowArray b{};
+  for (int offset : {0,3}) {
+    CHECK(stream.get_next(&stream, &b) == 0 && b.release);
+    CHECK(b.offset == 0 && b.length == (offset ? 2 : 1));
+    CHECK(b.children[0]->offset == offset && b.children[0]->length == b.length);
+    CHECK(b.children[0]->null_count == 1);
+    b.release(&b);
+  }
+  CHECK(stream.get_next(&stream, &b) == 0 && !b.release);
+  stream.release(&stream);
+}
+
+void test_pinned_readers() {
+  LtapStore store;
+  TableSchema t;
+  t.name = "t";
+  t.columns = {{"x", ValueType::kInt64}};
+  store.register_table(t);
+  store.ingest_initial_rows("t", {1,2}, {{RowValue::make_int(100)}, {RowValue::make_int(300)}});
+  auto old = store.current_manifest();
+  apply(store, {{"t",1,1,DeltaOp::kUpdate,{RowValue::make_int(500)}}});
+  auto newer = store.current_manifest();
+  store.compact_now("t");
+
+  // Open after publication and compaction. Both views remain independently readable.
+  auto sum = [](std::shared_ptr<const Manifest> m) {
+    ArrowArrayStream input{};
+    if (LtapStore::c_open_snapshot_stream(const_cast<Manifest*>(m.get()), "t",
+                                          m->snapshot_lsn, &input)) return int64_t(-1);
+    int64_t result = 0;
+    ArrowArray b{};
+    while (true) {
+      if (input.get_next(&input, &b)) { result = -1; break; }
+      if (!b.release) break;
+      auto* col = b.children[0];
+      auto* values = static_cast<const int64_t*>(col->buffers[1]);
+      for (int64_t i = 0; i < b.length; ++i) result += values[col->offset + i];
+      b.release(&b);
+    }
+    input.release(&input);
+    return result;
+  };
+  int64_t a, b, c;
+  std::thread first([&] { a = sum(old); });
+  std::thread second([&] { b = sum(newer); });
+  std::thread third([&] { c = sum(newer); });
+  apply(store, {{"t",1,0,DeltaOp::kDelete,{}}});
+  first.join(); second.join(); third.join();
+  CHECK(a == 400 && b == 800 && c == 800);
+  ArrowArrayStream in{};
+  CHECK(store.export_table_arrow_stream("t", old->snapshot_lsn, &in) != 0);
+  CHECK(store.export_table_arrow_stream("t", store.applied_lsn(), &in) == 0);
+  ArrowArray batch{};
+  CHECK(in.get_next(&in, &batch) == 0 && batch.release);
+  int rc = 0;
+  std::thread intruder([&] {
+    ArrowArray extra{};
+    rc = in.get_next(&in, &extra);
+  });
+  intruder.join();
+  CHECK(rc == EPERM);
+  in.release(&in);
+  CHECK(batch.length == 1);
+  batch.release(&batch);
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
+  test_micro_sliced_groups(build_dir);
+  test_visible_rows(build_dir);
+  test_pinned_readers();
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();

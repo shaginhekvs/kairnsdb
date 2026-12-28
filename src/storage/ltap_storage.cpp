@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstring>
 
 #if defined(__APPLE__)
@@ -318,10 +319,12 @@ void LtapStore::ingest_initial_rows(const std::string& table_name,
 }
 
 uint64_t LtapStore::enqueue_committed_batch(CommittedBatch batch) {
-  uint64_t lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel);
-  batch.lsn = lsn;
+  uint64_t lsn;
   {
     std::lock_guard<std::mutex> lk(queue_mu_);
+    // The order of assignment must match the order seen by the applier.
+    lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel);
+    batch.lsn = lsn;
     pending_queue_.push_back(std::move(batch));
   }
   queue_cv_.notify_one();
@@ -373,17 +376,11 @@ void LtapStore::apply_batch_locked(const CommittedBatch& batch) {
     std::vector<int64_t> ins_rowids;
     std::vector<std::vector<RowValue>> ins_rows;
     for (const RowDelta* d : deltas) {
-      if (d->op == DeltaOp::kDelete) {
-        if (!new_del->is_deleted(d->old_rowid)) {
-          if (new_snap->total_live_rows > 0) --new_snap->total_live_rows;
-        }
-        new_del->mark_deleted(d->old_rowid, batch.lsn);
-      } else if (d->op == DeltaOp::kUpdate) {
-        // Supersede older versions (< batch.lsn) while keeping the new row at batch.lsn live!
-        if (!new_del->is_deleted(d->old_rowid)) {
-          if (new_snap->total_live_rows > 0) --new_snap->total_live_rows;
-        }
-        new_del->mark_deleted(d->old_rowid, batch.lsn - 1);
+      if (d->op == DeltaOp::kDelete || d->op == DeltaOp::kUpdate) {
+        // Each committed old image removes one live row. An older watermark
+        // for the same rowid may refer to a superseded version.
+        if (new_snap->total_live_rows) --new_snap->total_live_rows;
+        new_del->mark_deleted(d->old_rowid, batch.lsn - (d->op == DeltaOp::kUpdate));
       }
       if (d->op == DeltaOp::kInsert || d->op == DeltaOp::kUpdate) {
         ins_rowids.push_back(d->new_rowid);
@@ -515,7 +512,10 @@ namespace {
 
 struct TableArrowStreamState {
   std::shared_ptr<const TableSnapshot> snap;
+  // Bind on first read, allowing construction on a different thread.
+  std::atomic<uint64_t> consumer{0};
   size_t seg_idx = 0;
+  size_t row = 0;
   std::string last_err;
 };
 
@@ -601,10 +601,35 @@ static int stream_get_schema(ArrowArrayStream* stream, ArrowSchema* out) {
 static int stream_get_next(ArrowArrayStream* stream, ArrowArray* out) {
   auto* st = static_cast<TableArrowStreamState*>(stream->private_data);
   std::memset(out, 0, sizeof(*out));
-  if (st->seg_idx >= st->snap->segments.size()) {
-    return 0;  // End of stream (out->release == nullptr)
+  static std::atomic<uint64_t> next_consumer{1};
+  thread_local const uint64_t me = next_consumer.fetch_add(1, std::memory_order_relaxed);
+  auto owner = st->consumer.load(std::memory_order_relaxed);
+  if (owner != me && (owner || !st->consumer.compare_exchange_strong(owner, me)))
+    return EPERM;
+
+  // A struct validity bit cannot hide a row from COUNT(*). Return a
+  // zero-copy child slice for each consecutive run of visible rows.
+  std::shared_ptr<const ColumnarSegment> seg;
+  size_t start = 0, length = 0;
+  while (!length) {
+    if (st->seg_idx == st->snap->segments.size()) return 0;
+    seg = st->snap->segments[st->seg_idx];
+    const auto& del = *st->snap->deleted_rowids;
+    if (del.empty()) {
+      length = seg->num_rows;
+      ++st->seg_idx;
+      continue;
+    }
+    auto hidden = [&](size_t i) { return del.is_deleted_at(seg->rowids[i], seg->max_lsn); };
+    while (st->row < seg->num_rows && hidden(st->row)) ++st->row;
+    start = st->row;
+    while (st->row < seg->num_rows && !hidden(st->row)) ++st->row;
+    length = st->row - start;
+    if (st->row == seg->num_rows) {
+      ++st->seg_idx;
+      st->row = 0;
+    }
   }
-  auto seg = st->snap->segments[st->seg_idx++];
   const size_t ncols = seg->columns.size();
 
   auto* sh = new StructArrayHolder();
@@ -618,9 +643,14 @@ static int stream_get_next(ArrowArrayStream* stream, ArrowArray* out) {
     std::memset(ca, 0, sizeof(*ca));
     auto* ch = new ChildArrayHolder();
     ch->seg = seg;
-    ca->length = static_cast<int64_t>(col->row_count);
+    ca->length = static_cast<int64_t>(length);
     ca->null_count = static_cast<int64_t>(col->null_count);
-    ca->offset = 0;
+    ca->offset = static_cast<int64_t>(start);
+    if (col->null_count && length != seg->num_rows) {
+      ca->null_count = 0;
+      for (size_t i = start; i < start + length; ++i)
+        if (!(col->validity[i >> 3] & (1u << (i & 7)))) ++ca->null_count;
+    }
     if (col->physical_type == ValueType::kText || col->physical_type == ValueType::kBlob) {
       ca->n_buffers = 3;
       ch->buffers[0] = col->validity;
@@ -637,7 +667,7 @@ static int stream_get_next(ArrowArrayStream* stream, ArrowArray* out) {
     sh->children[c] = ca;
   }
 
-  out->length = static_cast<int64_t>(seg->num_rows);
+  out->length = static_cast<int64_t>(length);
   out->null_count = 0;
   out->offset = 0;
   out->n_buffers = 1;
@@ -663,11 +693,19 @@ static void stream_release(ArrowArrayStream* stream) {
 }  // namespace
 
 int LtapStore::export_table_arrow_stream(const std::string& table_name,
-                                         uint64_t /*snapshot_lsn*/,
+                                         uint64_t snapshot_lsn,
                                          ArrowArrayStream* out_stream) const {
   auto m = current_manifest();
+  return c_open_snapshot_stream(const_cast<Manifest*>(m.get()), table_name.c_str(),
+                                snapshot_lsn, out_stream);
+}
+
+int LtapStore::c_open_snapshot_stream(void* ctx, const char* table_name,
+                                       uint64_t snapshot_lsn, ArrowArrayStream* out_stream) {
+  const auto* m = static_cast<const Manifest*>(ctx);
+  if (!m || !table_name || !out_stream || snapshot_lsn != m->snapshot_lsn) return EINVAL;
   auto it = m->tables.find(table_name);
-  if (it == m->tables.end()) return -1;
+  if (it == m->tables.end()) return ENOENT;
   auto* st = new TableArrowStreamState();
   st->snap = it->second;
   out_stream->get_schema = stream_get_schema;
