@@ -780,10 +780,65 @@ void test_visible_rows(const std::string& build_dir) {
   stream.release(&stream);
 }
 
+void test_pinned_readers() {
+  LtapStore store;
+  TableSchema t;
+  t.name = "t";
+  t.columns = {{"x", ValueType::kInt64}};
+  store.register_table(t);
+  store.ingest_initial_rows("t", {1,2}, {{RowValue::make_int(100)}, {RowValue::make_int(300)}});
+  auto old = store.current_manifest();
+  apply(store, {{"t",1,1,DeltaOp::kUpdate,{RowValue::make_int(500)}}});
+  auto newer = store.current_manifest();
+  store.compact_now("t");
+
+  // Open after publication and compaction. Both views remain independently readable.
+  auto sum = [](std::shared_ptr<const Manifest> m) {
+    ArrowArrayStream input{};
+    if (LtapStore::c_open_snapshot_stream(const_cast<Manifest*>(m.get()), "t",
+                                          m->snapshot_lsn, &input)) return int64_t(-1);
+    int64_t result = 0;
+    ArrowArray b{};
+    while (true) {
+      if (input.get_next(&input, &b)) { result = -1; break; }
+      if (!b.release) break;
+      auto* col = b.children[0];
+      auto* values = static_cast<const int64_t*>(col->buffers[1]);
+      for (int64_t i = 0; i < b.length; ++i) result += values[col->offset + i];
+      b.release(&b);
+    }
+    input.release(&input);
+    return result;
+  };
+  int64_t a, b, c;
+  std::thread first([&] { a = sum(old); });
+  std::thread second([&] { b = sum(newer); });
+  std::thread third([&] { c = sum(newer); });
+  apply(store, {{"t",1,0,DeltaOp::kDelete,{}}});
+  first.join(); second.join(); third.join();
+  CHECK(a == 400 && b == 800 && c == 800);
+  ArrowArrayStream in{};
+  CHECK(store.export_table_arrow_stream("t", old->snapshot_lsn, &in) != 0);
+  CHECK(store.export_table_arrow_stream("t", store.applied_lsn(), &in) == 0);
+  ArrowArray batch{};
+  CHECK(in.get_next(&in, &batch) == 0 && batch.release);
+  int rc = 0;
+  std::thread intruder([&] {
+    ArrowArray extra{};
+    rc = in.get_next(&in, &extra);
+  });
+  intruder.join();
+  CHECK(rc == EPERM);
+  in.release(&in);
+  CHECK(batch.length == 1);
+  batch.release(&batch);
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_micro_sliced_groups(build_dir);
   test_visible_rows(build_dir);
+  test_pinned_readers();
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();

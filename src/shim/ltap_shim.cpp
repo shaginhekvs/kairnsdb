@@ -116,6 +116,8 @@ void LtapStmt::release_arrow_state() {
     stream_.release(&stream_);
   }
   stream_active_ = false;
+  snapshot_ = {};
+  pinned_manifest_.reset();
   olap_executed_ = false;
 }
 
@@ -220,11 +222,17 @@ int LtapStmt::bind_null(int idx) {
 }
 
 int LtapStmt::execute_olap() {
-  // Saboteur #8: if bind storage classes drifted across sqlite3_reset, fail-closed to SQLite!
-  if (bind_types_changed_) {
+  // A statement can be prepared before a commit and executed (or reset) after it.
+  const bool caught_up = !conn_.router().config().strict_ryow ||
+      conn_.store().wait_for_lsn(conn_.last_committed_lsn(), 5000);
+  auto manifest = conn_.store().current_manifest();
+  auto current = conn_.router().route(sql_, *manifest, conn_.is_in_dirty_transaction(),
+                                      conn_.is_external_writer_detected(), conn_.plugin()->caps.capability_flags);
+  if (bind_types_changed_ || !caught_up || current.decision != RouteDecision::kRouteToOlap) {
     is_olap_ = false;
     route_.decision = RouteDecision::kFallbackToSqlite;
-    route_.reason = FallbackReason::kBindTypeDrift;
+    route_.reason = bind_types_changed_ ? FallbackReason::kBindTypeDrift :
+                    !caught_up ? FallbackReason::kStaleSnapshot : current.reason;
     int rc = sqlite3_prepare_v2(conn_.raw_db(), sql_.c_str(),
                                 static_cast<int>(sql_.size()), &sqlite_stmt_, nullptr);
     if (rc != SQLITE_OK) return rc;
@@ -241,21 +249,15 @@ int LtapStmt::execute_olap() {
 
   for (const auto& [idx, v] : bindings_) prev_bind_types_[idx] = v.type;
 
-  // Strict RYOW mode waits until applier catches up to last_committed_lsn
-  if (conn_.router().config().strict_ryow) {
-    conn_.store().wait_for_lsn(conn_.last_committed_lsn(), 5000);
-  }
-
   EpochManager::ReadGuard ebr_guard(conn_.store().epoch_manager());
-  auto manifest = conn_.store().current_manifest();
-
-  SnapshotToken snap{};
+  pinned_manifest_ = manifest;
+  auto& snap = snapshot_;
   snap.snapshot_lsn = manifest->snapshot_lsn;
   snap.wal_mx_frame = manifest->wal_mx_frame;
   snap.wal_salt1 = manifest->wal_salt1;
   snap.wal_salt2 = manifest->wal_salt2;
-  snap.table_provider_ctx = &conn_.store();
-  snap.open_table_stream = &LtapStore::c_open_table_stream;
+  snap.table_provider_ctx = const_cast<Manifest*>(manifest.get());
+  snap.open_table_stream = &LtapStore::c_open_snapshot_stream;
 
   char* err_msg = nullptr;
   conn_.register_active_stmt(this);

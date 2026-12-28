@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstring>
 
 #if defined(__APPLE__)
@@ -318,10 +319,12 @@ void LtapStore::ingest_initial_rows(const std::string& table_name,
 }
 
 uint64_t LtapStore::enqueue_committed_batch(CommittedBatch batch) {
-  uint64_t lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel);
-  batch.lsn = lsn;
+  uint64_t lsn;
   {
     std::lock_guard<std::mutex> lk(queue_mu_);
+    // The order of assignment must match the order seen by the applier.
+    lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel);
+    batch.lsn = lsn;
     pending_queue_.push_back(std::move(batch));
   }
   queue_cv_.notify_one();
@@ -509,6 +512,8 @@ namespace {
 
 struct TableArrowStreamState {
   std::shared_ptr<const TableSnapshot> snap;
+  // Bind on first read, allowing construction on a different thread.
+  std::atomic<uint64_t> consumer{0};
   size_t seg_idx = 0;
   size_t row = 0;
   std::string last_err;
@@ -596,6 +601,12 @@ static int stream_get_schema(ArrowArrayStream* stream, ArrowSchema* out) {
 static int stream_get_next(ArrowArrayStream* stream, ArrowArray* out) {
   auto* st = static_cast<TableArrowStreamState*>(stream->private_data);
   std::memset(out, 0, sizeof(*out));
+  static std::atomic<uint64_t> next_consumer{1};
+  thread_local const uint64_t me = next_consumer.fetch_add(1, std::memory_order_relaxed);
+  auto owner = st->consumer.load(std::memory_order_relaxed);
+  if (owner != me && (owner || !st->consumer.compare_exchange_strong(owner, me)))
+    return EPERM;
+
   // A struct validity bit cannot hide a row from COUNT(*). Return a
   // zero-copy child slice for each consecutive run of visible rows.
   std::shared_ptr<const ColumnarSegment> seg;
@@ -682,11 +693,19 @@ static void stream_release(ArrowArrayStream* stream) {
 }  // namespace
 
 int LtapStore::export_table_arrow_stream(const std::string& table_name,
-                                         uint64_t /*snapshot_lsn*/,
+                                         uint64_t snapshot_lsn,
                                          ArrowArrayStream* out_stream) const {
   auto m = current_manifest();
+  return c_open_snapshot_stream(const_cast<Manifest*>(m.get()), table_name.c_str(),
+                                snapshot_lsn, out_stream);
+}
+
+int LtapStore::c_open_snapshot_stream(void* ctx, const char* table_name,
+                                       uint64_t snapshot_lsn, ArrowArrayStream* out_stream) {
+  const auto* m = static_cast<const Manifest*>(ctx);
+  if (!m || !table_name || !out_stream || snapshot_lsn != m->snapshot_lsn) return EINVAL;
   auto it = m->tables.find(table_name);
-  if (it == m->tables.end()) return -1;
+  if (it == m->tables.end()) return ENOENT;
   auto* st = new TableArrowStreamState();
   st->snap = it->second;
   out_stream->get_schema = stream_get_schema;
