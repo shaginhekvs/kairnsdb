@@ -123,6 +123,7 @@ class LtapStmt {
   RouteResult route_;
   bool is_olap_ = false;
   bool olap_executed_ = false;
+  bool exhausted_ = false;
   bool bind_types_changed_ = false;
 
   sqlite3_stmt* sqlite_stmt_ = nullptr;

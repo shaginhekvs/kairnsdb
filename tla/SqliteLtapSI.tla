@@ -3,6 +3,7 @@ EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
     MaxLsn,       \* Maximum transaction LSN to model-check (e.g. 4)
+    EpochReaders, \* Optional explicit guards protecting all later epochs
     Readers       \* Set of concurrent OLAP reader IDs (e.g. {"r1", "r2"})
 
 VARIABLES
@@ -83,7 +84,7 @@ BoundedCheckpoint ==
     /\ UNCHANGED <<walFrame, walDurable, manifestLsn, manifestDurable,
                    globalEpoch, readerEpoch, readerSnapLsn, liveSegments, retiredSegments>>
 
-\* 6. OLAP Reader enters EBR ReadGuard and pins current Manifest snapshot
+\* 6. Reader pins one manifest, optionally under an explicit epoch guard
 ReaderBegin(r) ==
     /\ readerEpoch[r] = 0
     /\ readerEpoch' = [readerEpoch EXCEPT ![r] = globalEpoch]
@@ -91,7 +92,7 @@ ReaderBegin(r) ==
     /\ UNCHANGED <<walFrame, walDurable, ckptFrame, manifestLsn, manifestDurable,
                    globalEpoch, liveSegments, retiredSegments>>
 
-\* 7. OLAP Reader finishes query and releases EBR ReadGuard
+\* 7. Reader releases its snapshot and any explicit epoch guard
 ReaderEnd(r) ==
     /\ readerEpoch[r] > 0
     /\ readerEpoch' = [readerEpoch EXCEPT ![r] = 0]
@@ -99,10 +100,11 @@ ReaderEnd(r) ==
     /\ UNCHANGED <<walFrame, walDurable, ckptFrame, manifestLsn, manifestDurable,
                    globalEpoch, liveSegments, retiredSegments>>
 
-\* 8. EBR Garbage Collector reclaims retired segments strictly older than all active readers
+\* 8. An exact pin protects its own snapshot. An epoch guard also protects later retirements.
 EbrReclaim ==
     /\ \E seg \in retiredSegments :
-        /\ \A r \in Readers : (readerEpoch[r] = 0 \/ seg < readerEpoch[r])
+        /\ \A r \in Readers : readerEpoch[r] = 0 \/
+             (IF r \in EpochReaders THEN seg < readerEpoch[r] ELSE seg # readerEpoch[r])
         /\ retiredSegments' = retiredSegments \ {seg}
         /\ liveSegments' = liveSegments \ {seg}
     /\ UNCHANGED <<walFrame, walDurable, ckptFrame, manifestLsn, manifestDurable,

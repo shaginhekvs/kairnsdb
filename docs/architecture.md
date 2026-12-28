@@ -19,7 +19,7 @@ SQLite's loadable virtual table API (`sqlite3_create_module`) uses `xBestIndex` 
    - **L1 Base Segments**: Compacted on a low-priority background thread (Linux `SCHED_BATCH`/`nice`, Windows `THREAD_PRIORITY_BELOW_NORMAL`, or macOS `QOS_CLASS_UTILITY`) using Frame-of-Reference BitPacking.
 3. **Two-Tier Isolated Allocator**:
    - **Tier 1 (`BumpArena`)**: Per-thread 2 MB slabs with $O(1)$ bulk `reset()` — **5.5×–7.9×** faster than system `malloc`/`free`.
-   - **Tier 2 (`EpochManager`)**: Lock-free Epoch-Based Reclamation (EBR) ensuring analytical readers never acquire locks or pin SQLite WAL read-marks.
+   - **Tier 2 (`EpochManager`)**: Explicit epoch guards defer reclamation until all guards at or before the retirement epoch leave.
 
 ## Plane 2: Modular `OlapEngineVTable` C-ABI
 
@@ -71,3 +71,18 @@ that rowid gets a fresh position. Each cursor skips its own snapshot's gaps,
 so an unchanged segment produces a single zero-copy batch. Alternating
 deletions can still produce one batch per surviving row until compaction.
 Compaction remaps live positions and starts with empty deletion lists.
+
+### Reclamation and memory limits
+
+Acquiring a manifest briefly takes the publication lock. A statement pins that
+specific manifest until its stream finishes, resets or closes. A slow query
+does not keep every subsequent manifest alive. A returned batch retains its
+segment and memory pool even if the originating stream or store closes.
+Explicit epoch guards additionally protect all retirements at or after their
+epoch. The last guard drains eligible retirements without another commit.
+
+The storage pool accounts for aligned column buffers, live index nodes and
+buckets, and retained deletion lists and their map storage. It does not bound
+the process heap or transient staging allocations. An allocation failure
+during replay invalidates the analytical cache. A failed compaction leaves
+the previous table readable.

@@ -144,7 +144,9 @@ ValueType TableSnapshot::resolve_static_type(size_t col_idx, bool* safe_for_olap
 void DeleteVector::add_positions(size_t segment, std::vector<size_t>& added) {
   const auto& previous = positions(segment);
   std::sort(added.begin(), added.end());
-  auto merged = std::make_shared<Positions>();
+  auto pool = lists_.get_allocator().pool;
+  auto merged = std::allocate_shared<Positions>(PoolAllocator<Positions>(pool),
+                                                 PoolAllocator<size_t>(pool));
   merged->reserve(previous.size() + added.size());
   // The live index only hands out a given physical position once.
   std::merge(previous.begin(), previous.end(), added.begin(), added.end(),
@@ -153,7 +155,7 @@ void DeleteVector::add_positions(size_t segment, std::vector<size_t>& added) {
   count_ += added.size();
 }
 
-LtapStore::LtapStore(size_t memory_limit_bytes) : pool_(memory_limit_bytes) {
+LtapStore::LtapStore(size_t memory_limit_bytes) : pool_(std::make_shared<MemoryPool>(memory_limit_bytes)) {
   manifest_ = std::make_shared<Manifest>();
   applier_thread_ = std::thread([this]() {
 #if defined(__APPLE__)
@@ -173,20 +175,39 @@ LtapStore::~LtapStore() {
   if (applier_thread_.joinable()) applier_thread_.join();
 }
 
+// Snapshot readers retain their own shared reference. Explicit epoch guards
+// also protect callers until they leave. Run callbacks outside manifest_mu_.
+void LtapStore::publish_locked(std::shared_ptr<const Manifest> next) {
+  auto previous = std::move(manifest_);
+  manifest_ = std::move(next);
+  epoch_mgr_.retire([previous = std::move(previous)]() mutable { previous.reset(); });
+  epoch_mgr_.advance_epoch();
+}
+
+void LtapStore::mark_applied(uint64_t lsn) {
+  {
+    std::lock_guard<std::mutex> lk(lsn_mu_);
+    applied_lsn_.store(lsn, std::memory_order_release);
+  }
+  lsn_cv_.notify_all();
+}
+
 void LtapStore::register_table(const TableSchema& schema) {
-  std::lock_guard<std::mutex> lk(manifest_mu_);
+  std::unique_lock<std::mutex> lk(manifest_mu_);
   auto next = std::make_shared<Manifest>(*manifest_);
   auto snap = std::make_shared<TableSnapshot>();
   snap->schema = schema;
   snap->schema_epoch = next->schema_epoch;
-  snap->deleted_rowids = std::make_shared<DeleteVector>();
+  snap->deleted_rowids = std::make_shared<DeleteVector>(pool_);
   snap->combined_type_masks.assign(schema.columns.size(), 0);
   snap->global_min_i64.assign(schema.columns.size(), INT64_MAX);
   snap->global_max_i64.assign(schema.columns.size(), INT64_MIN);
   next->tables[schema.name] = snap;
-  live_rows_[schema.name].clear();
-  manifest_ = next;
-  epoch_mgr_.advance_epoch();
+  live_rows_.erase(schema.name);
+  live_rows_.try_emplace(schema.name, IndexAllocator(pool_));
+  publish_locked(next);
+  lk.unlock();
+  epoch_mgr_.try_reclaim();
 }
 
 std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
@@ -204,10 +225,15 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
   const size_t n = rows.size();
   const size_t ncols = schema.columns.size();
   seg->columns.resize(ncols);
+  auto required = [&](size_t bytes) {
+    auto* data = pool_->allocate_aligned(bytes);
+    if (!data) throw std::bad_alloc();
+    return data;
+  };
 
   for (size_t c = 0; c < ncols; ++c) {
     auto col = std::make_shared<AlignedColumnBuffer>();
-    col->pool = &pool_;
+    col->pool = pool_;
     col->row_count = n;
 
     uint8_t mask = 0;
@@ -239,21 +265,19 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
     // Validity bitmap (16 KB page-aligned)
     if (n > 0) {
       col->validity_bytes = (n + 7) / 8;
-      col->validity = static_cast<uint8_t*>(pool_.allocate_aligned(col->validity_bytes, kPageAlign));
-      if (col->validity) {
-        std::memset(col->validity, 0, col->validity_bytes);
-        for (size_t r = 0; r < n; ++r) {
-          const RowValue& v = (c < rows[r].size()) ? rows[r][c] : RowValue::make_null();
-          if (v.type != ValueType::kNull) {
-            col->validity[r >> 3] |= static_cast<uint8_t>(1u << (r & 7u));
-          }
+      col->validity = static_cast<uint8_t*>(required(col->validity_bytes));
+      std::memset(col->validity, 0, col->validity_bytes);
+      for (size_t r = 0; r < n; ++r) {
+        const RowValue& v = (c < rows[r].size()) ? rows[r][c] : RowValue::make_null();
+        if (v.type != ValueType::kNull) {
+          col->validity[r >> 3] |= static_cast<uint8_t>(1u << (r & 7u));
         }
       }
     }
 
     if (n > 0 && phys == ValueType::kInt64) {
       col->data_bytes = n * sizeof(int64_t);
-      auto* arr = static_cast<int64_t*>(pool_.allocate_aligned(col->data_bytes, kPageAlign));
+      auto* arr = static_cast<int64_t*>(required(col->data_bytes));
       col->data = arr;
       for (size_t r = 0; r < n; ++r) {
         const RowValue& v = (c < rows[r].size()) ? rows[r][c] : RowValue::make_null();
@@ -264,7 +288,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
         uint8_t bw = 64;
         size_t pbytes = bitpack_encode_i64(arr, n, base, bw, nullptr);
         if (bw < 48 && pbytes > 0) {
-          col->packed_data = static_cast<uint8_t*>(pool_.allocate_aligned(pbytes, kPageAlign));
+          col->packed_data = static_cast<uint8_t*>(pool_->allocate_aligned(pbytes, kPageAlign));
           if (col->packed_data) {
             bitpack_encode_i64(arr, n, base, bw, col->packed_data);
             col->packed_bytes = pbytes;
@@ -276,7 +300,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
       }
     } else if (n > 0 && phys == ValueType::kDouble) {
       col->data_bytes = n * sizeof(double);
-      auto* arr = static_cast<double*>(pool_.allocate_aligned(col->data_bytes, kPageAlign));
+      auto* arr = static_cast<double*>(required(col->data_bytes));
       col->data = arr;
       for (size_t r = 0; r < n; ++r) {
         const RowValue& v = (c < rows[r].size()) ? rows[r][c] : RowValue::make_null();
@@ -286,7 +310,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
       }
     } else if (n > 0 && (phys == ValueType::kText || phys == ValueType::kBlob)) {
       col->offsets_bytes = (n + 1) * sizeof(int32_t);
-      col->offsets = static_cast<int32_t*>(pool_.allocate_aligned(col->offsets_bytes, kPageAlign));
+      col->offsets = static_cast<int32_t*>(required(col->offsets_bytes));
       size_t total_len = 0;
       for (size_t r = 0; r < n; ++r) {
         col->offsets[r] = static_cast<int32_t>(total_len);
@@ -295,7 +319,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
       }
       col->offsets[n] = static_cast<int32_t>(total_len);
       col->data_bytes = std::max<size_t>(1, total_len);
-      auto* buf = static_cast<char*>(pool_.allocate_aligned(col->data_bytes, kPageAlign));
+      auto* buf = static_cast<char*>(required(col->data_bytes));
       col->data = buf;
       size_t pos = 0;
       for (size_t r = 0; r < n; ++r) {
@@ -315,44 +339,54 @@ void LtapStore::ingest_initial_rows(const std::string& table_name,
                                     const std::vector<int64_t>& rowids,
                                     const std::vector<std::vector<RowValue>>& rows,
                                     uint64_t lsn) {
-  std::lock_guard<std::mutex> lk(manifest_mu_);
+  std::unique_lock<std::mutex> lk(manifest_mu_);
   auto next = std::make_shared<Manifest>(*manifest_);
   auto it = next->tables.find(table_name);
   if (it == next->tables.end()) return;
 
-  auto& index = live_rows_.at(table_name);
-  bool valid = rowids.size() == rows.size();
-  for (size_t r = 0; valid && r < rowids.size(); ++r)
-    valid = index.emplace(rowids[r], Location{it->second->segments.size(), r}).second;
-  if (!valid) {
-    // A partial or ambiguous mapping cannot be used for future updates.
+  try {
+    auto& index = live_rows_.at(table_name);
+    bool valid = rowids.size() == rows.size();
+    for (size_t r = 0; valid && r < rowids.size(); ++r)
+      valid = index.emplace(rowids[r], Location{it->second->segments.size(), r}).second;
+    if (!valid) {
+      // A partial or ambiguous mapping cannot be used for future updates.
+      live_rows_.erase(table_name);
+      next->tables.erase(it);
+      publish_locked(next);
+      lk.unlock();
+      epoch_mgr_.try_reclaim();
+      return;
+    }
+    auto old_snap = it->second;
+    auto new_snap = std::make_shared<TableSnapshot>(*old_snap);
+    auto seg = build_segment(new_snap->schema, rowids, rows, lsn, /*bitpack_l1=*/true);
+    new_snap->segments.push_back(seg);
+    new_snap->total_live_rows += seg->num_rows;
+    for (size_t c = 0; c < seg->columns.size(); ++c) {
+      new_snap->combined_type_masks[c] |= seg->columns[c]->type_mask;
+      if (seg->columns[c]->min_i64 < new_snap->global_min_i64[c])
+        new_snap->global_min_i64[c] = seg->columns[c]->min_i64;
+      if (seg->columns[c]->max_i64 > new_snap->global_max_i64[c])
+        new_snap->global_max_i64[c] = seg->columns[c]->max_i64;
+    }
+    next->tables[table_name] = new_snap;
+    if (lsn > next->snapshot_lsn) next->snapshot_lsn = lsn;
+    publish_locked(next);
+    uint64_t cur_next = next_lsn_.load(std::memory_order_relaxed);
+    while (cur_next <= next->snapshot_lsn &&
+           !next_lsn_.compare_exchange_weak(cur_next, next->snapshot_lsn + 1,
+                                            std::memory_order_acq_rel)) {
+    }
+    mark_applied(next->snapshot_lsn);
+  } catch (const std::bad_alloc&) {
+    // Never leave a partially indexed table eligible for acceleration.
     live_rows_.erase(table_name);
-    next->tables.erase(it);
-    manifest_ = next;
-    return;
+    next->tables.erase(table_name);
+    publish_locked(next);
   }
-  auto old_snap = it->second;
-  auto new_snap = std::make_shared<TableSnapshot>(*old_snap);
-  auto seg = build_segment(new_snap->schema, rowids, rows, lsn, /*bitpack_l1=*/true);
-  new_snap->segments.push_back(seg);
-  new_snap->total_live_rows += seg->num_rows;
-  for (size_t c = 0; c < seg->columns.size(); ++c) {
-    new_snap->combined_type_masks[c] |= seg->columns[c]->type_mask;
-    if (seg->columns[c]->min_i64 < new_snap->global_min_i64[c])
-      new_snap->global_min_i64[c] = seg->columns[c]->min_i64;
-    if (seg->columns[c]->max_i64 > new_snap->global_max_i64[c])
-      new_snap->global_max_i64[c] = seg->columns[c]->max_i64;
-  }
-  next->tables[table_name] = new_snap;
-  if (lsn > next->snapshot_lsn) next->snapshot_lsn = lsn;
-  manifest_ = next;
-  applied_lsn_.store(next->snapshot_lsn, std::memory_order_release);
-  uint64_t cur_next = next_lsn_.load(std::memory_order_relaxed);
-  while (cur_next <= next->snapshot_lsn &&
-         !next_lsn_.compare_exchange_weak(cur_next, next->snapshot_lsn + 1,
-                                          std::memory_order_acq_rel)) {
-  }
-  epoch_mgr_.advance_epoch();
+  lk.unlock();
+  epoch_mgr_.try_reclaim();
 }
 
 uint64_t LtapStore::enqueue_committed_batch(CommittedBatch batch) {
@@ -386,10 +420,19 @@ void LtapStore::applier_loop() {
       local.swap(pending_queue_);
     }
     for (const auto& batch : local) {
-      std::lock_guard<std::mutex> mlk(manifest_mu_);
-      apply_batch_locked(batch);
+      std::unique_lock<std::mutex> mlk(manifest_mu_);
+      try {
+        apply_batch_locked(batch);
+      } catch (const std::bad_alloc&) {
+        // SQLite already committed. Drop the cache, including any partially
+        // updated indexes, and let subsequent reads fall back to SQLite.
+        invalidate_locked(batch.lsn);
+      }
+      mark_applied(manifest_->snapshot_lsn);
+      mlk.unlock();
+      // A burst of queued commits must not pin every intermediate manifest.
+      epoch_mgr_.try_reclaim();
     }
-    epoch_mgr_.try_reclaim();
   }
 }
 
@@ -468,17 +511,11 @@ void LtapStore::apply_batch_locked(const CommittedBatch& batch) {
     next->tables[tname] = new_snap;
   }
 
-  auto old_manifest = manifest_;
-  manifest_ = next;
-  epoch_mgr_.advance_epoch();
-  epoch_mgr_.retire([old_manifest]() mutable { old_manifest.reset(); });
-
-  applied_lsn_.store(next->snapshot_lsn, std::memory_order_release);
-  lsn_cv_.notify_all();
+  publish_locked(next);
 }
 
 void LtapStore::compact_now(const std::string& table_name) {
-  std::lock_guard<std::mutex> lk(manifest_mu_);
+  std::unique_lock<std::mutex> lk(manifest_mu_);
   auto next = std::make_shared<Manifest>(*manifest_);
   for (auto& [tname, snap_ptr] : next->tables) {
     if (!table_name.empty() && tname != table_name) continue;
@@ -520,12 +557,18 @@ void LtapStore::compact_now(const std::string& table_name) {
     auto compacted = std::make_shared<TableSnapshot>();
     compacted->schema = snap_ptr->schema;
     compacted->schema_epoch = snap_ptr->schema_epoch;
-    compacted->deleted_rowids = std::make_shared<DeleteVector>();
+    compacted->deleted_rowids = std::make_shared<DeleteVector>(pool_);
     compacted->combined_type_masks.assign(compacted->schema.columns.size(), 0);
     compacted->global_min_i64.assign(compacted->schema.columns.size(), INT64_MAX);
     compacted->global_max_i64.assign(compacted->schema.columns.size(), INT64_MIN);
     if (!live_rows.empty()) {
-      auto l1 = build_segment(compacted->schema, live_rowids, live_rows, next->snapshot_lsn, true);
+      std::shared_ptr<ColumnarSegment> l1;
+      try {
+        l1 = build_segment(compacted->schema, live_rowids, live_rows, next->snapshot_lsn, true);
+      } catch (const std::bad_alloc&) {
+        // Opportunistic compaction can wait until readers release buffers.
+        continue;
+      }
       compacted->segments.push_back(l1);
       compacted->total_live_rows = l1->num_rows;
       for (size_t c = 0; c < l1->columns.size(); ++c) {
@@ -539,23 +582,25 @@ void LtapStore::compact_now(const std::string& table_name) {
       index.at(live_rowids[r]) = Location{0, r};
     next->tables[tname] = compacted;
   }
-  auto old_manifest = manifest_;
-  manifest_ = next;
-  epoch_mgr_.advance_epoch();
-  epoch_mgr_.retire([old_manifest]() mutable { old_manifest.reset(); });
+  publish_locked(next);
+  lk.unlock();
   epoch_mgr_.try_reclaim();
 }
 
-void LtapStore::invalidate_all_tables() {
-  std::lock_guard<std::mutex> lk(manifest_mu_);
+void LtapStore::invalidate_locked(uint64_t lsn) {
   auto next = std::make_shared<Manifest>();
-  next->snapshot_lsn = manifest_->snapshot_lsn;
+  next->snapshot_lsn = std::max(lsn, manifest_->snapshot_lsn);
   next->schema_epoch = manifest_->schema_epoch + 1;
   live_rows_.clear();
-  auto old_manifest = manifest_;
-  manifest_ = next;
-  epoch_mgr_.advance_epoch();
-  epoch_mgr_.retire([old_manifest]() mutable { old_manifest.reset(); });
+  publish_locked(next);
+}
+
+void LtapStore::invalidate_all_tables() {
+  {
+    std::lock_guard<std::mutex> lk(manifest_mu_);
+    invalidate_locked(manifest_->snapshot_lsn);
+  }
+  epoch_mgr_.try_reclaim();
 }
 
 std::shared_ptr<const Manifest> LtapStore::current_manifest() const {

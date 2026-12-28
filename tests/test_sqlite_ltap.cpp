@@ -1,3 +1,4 @@
+#include <barrier>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -33,6 +34,12 @@ static int g_pass = 0;
     }                                                                        \
     ++g_pass;                                                                \
   } while (0)
+
+// Set LTAP_DATAFUSION_PLUGIN to exercise the optional Rust build.
+static std::string datafusion_plugin() {
+  auto* path = std::getenv("LTAP_DATAFUSION_PLUGIN");
+  return path ? path : "plugins/datafusion/target/release/libltap_datafusion.dylib";
+}
 
 void test_memory_pool_and_bump_arena() {
   // Test hard cap, 16 KB UMA page alignment, O(1) reset, and spill signal
@@ -87,8 +94,8 @@ void test_epoch_based_reclamation() {
     CHECK(ebr.try_reclaim() == 0);
     CHECK(freed.load() == 0);
   }
-  // Reader released; global epoch is 3, retired at 2 < 3 -> must reclaim!
-  CHECK(ebr.try_reclaim() == 1);
+  // The last guard releases pending work even with no subsequent publication.
+  CHECK(ebr.try_reclaim() == 0);
   CHECK(freed.load() == 1);
   CHECK(ebr.reclaimed_total() == 1);
 }
@@ -488,7 +495,7 @@ void test_route_report_count_distinct_and_null_parity(const std::string& build_d
       build_dir + "/libkairn_micro.dylib",
       build_dir + "/libltap_duckdb.dylib",
   };
-  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/plugins/datafusion/target/release/libltap_datafusion.dylib";
+  std::string df_plugin = datafusion_plugin();
   if (std::filesystem::exists(df_plugin)) plugins.push_back(df_plugin);
 
   for (const auto& ppath : plugins) {
@@ -726,11 +733,13 @@ void test_visible_rows(const std::string& build_dir) {
   store->ingest_initial_rows("orders", ids, rows);
   auto verify = [&](int expected, int count) {
     CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == size_t(count));
-    for (auto plugin : {"/libkairn_micro.dylib", "/libltap_duckdb.dylib"}) {
+    std::vector<std::string> plugins{build_dir + "/libkairn_micro.dylib", build_dir + "/libltap_duckdb.dylib"};
+    if (std::filesystem::exists(datafusion_plugin())) plugins.push_back(datafusion_plugin());
+    for (const auto& plugin : plugins) {
       LtapConnection conn(":memory:", store);
       CHECK(conn.open() == SQLITE_OK);
       std::string err;
-      CHECK(conn.load_plugin(build_dir + plugin, "{}", err));
+      CHECK(conn.load_plugin(plugin, "{}", err));
       auto q = conn.prepare("SELECT country, SUM(amount), COUNT(*) FROM orders GROUP BY country");
       CHECK(q->routed_to_olap());
       int groups = 0, n = 0, rc;
@@ -832,6 +841,31 @@ void test_pinned_readers() {
   in.release(&in);
   CHECK(batch.length == 1);
   batch.release(&batch);
+
+  // Pin four independent views before each write, then scan them as the
+  // applier and compactor publish the next version. No test counter is shared.
+  std::barrier start(5);
+  std::atomic<bool> valid{true};
+  std::vector<std::thread> readers;
+  constexpr int rounds = 40;
+  for (int r = 0; r < 4; ++r) {
+    readers.emplace_back([&] {
+      for (int i = 0; i < rounds; ++i) {
+        auto pinned = store.current_manifest();
+        start.arrive_and_wait();
+        if (sum(pinned) != 300 + i) valid.store(false);
+        start.arrive_and_wait();
+      }
+    });
+  }
+  for (int i = 0; i < rounds; ++i) {
+    start.arrive_and_wait();
+    apply(store, {{"t",2,2,DeltaOp::kUpdate,{RowValue::make_int(301 + i)}}});
+    if (i % 4 == 0) store.compact_now();
+    start.arrive_and_wait();
+  }
+  for (auto& thread : readers) thread.join();
+  CHECK(valid.load() && sum(store.current_manifest()) == 300 + rounds);
 }
 
 void test_row_identity() {
@@ -985,6 +1019,92 @@ void test_segment_deletes() {
   CHECK(!store.current_manifest()->tables.count("t"));
 }
 
+void test_snapshot_reclamation(const std::string& build_dir) {
+  TableSchema t;
+  t.name = "t";
+  t.columns = {{"x", ValueType::kInt64}};
+  auto row = [](int x) { return std::vector<RowValue>{RowValue::make_int(x)}; };
+  auto store = std::make_shared<LtapStore>();
+  store->register_table(t);
+  store->ingest_initial_rows("t", {1,2}, {row(10),row(20)});
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 1;
+  LtapConnection reader(":memory:", store, cfg);
+  CHECK(reader.open() == SQLITE_OK);
+  std::string err;
+  CHECK(reader.load_plugin(build_dir + "/libkairn_micro.dylib", "{}", err));
+  auto q = reader.prepare("SELECT SUM(x) FROM t");
+  CHECK(q->routed_to_olap() && q->step() == SQLITE_ROW && q->column_int64(0) == 30);
+  std::weak_ptr<const Manifest> original = store->current_manifest();
+  apply(*store, {{"t",1,1,DeltaOp::kUpdate,row(11)}});
+  std::weak_ptr<const Manifest> interim = store->current_manifest();
+  store->compact_now();
+  CHECK(!original.expired() && interim.expired());
+  CHECK(q->step() == SQLITE_DONE && original.expired());
+  CHECK(q->step() == SQLITE_DONE);
+  CHECK(q->reset() == SQLITE_OK && q->step() == SQLITE_ROW && q->column_int64(0) == 31);
+  CHECK(q->reset() == SQLITE_OK);
+
+  std::weak_ptr<const Manifest> guarded = store->current_manifest();
+  {
+    EpochManager::ReadGuard guard(store->epoch_manager());
+    store->invalidate_all_tables();
+    CHECK(!guarded.expired());
+  }
+  CHECK(guarded.expired() && store->memory_pool().used_bytes() == 0);
+
+  // Keep the stream beyond store shutdown, then the batch beyond stream release.
+  ArrowArrayStream in{};
+  std::weak_ptr<MemoryPool> budget;
+  {
+    LtapStore source;
+    source.register_table(t);
+    source.ingest_initial_rows("t", {1,2}, {row(10),row(20)});
+    apply(source, {{"t",1,0,DeltaOp::kDelete,{}}});
+    auto snap = source.current_manifest()->tables.at("t");
+    budget = snap->segments[0]->columns[0]->pool;
+    CHECK(snap->deleted_rowids->positions(0).get_allocator().pool == budget.lock());
+    CHECK(source.export_table_arrow_stream("t", source.applied_lsn(), &in) == 0);
+  }
+  CHECK(!budget.expired());
+  ArrowArray b{};
+  CHECK(in.get_next(&in, &b) == 0 && b.release && b.length == 1);
+  in.release(&in);
+  CHECK(static_cast<const int64_t*>(b.children[0]->buffers[1])[b.children[0]->offset] == 20);
+  b.release(&b);
+  CHECK(budget.expired());
+
+  LtapStore tiny(kPageAlign + 1024);
+  tiny.register_table(t);
+  tiny.ingest_initial_rows("t", {1}, {row(10)});
+  CHECK(tiny.current_manifest()->tables.empty() && tiny.memory_pool().oom_rejections());
+  CHECK(tiny.memory_pool().used_bytes() == 0);
+  LtapStore limited(2 * kPageAlign + 1024);
+  limited.register_table(t);
+  limited.ingest_initial_rows("t", {1}, {row(10)});
+  auto before = limited.current_manifest();
+  CHECK(before->tables.size() == 1);
+  auto failed = apply(limited, {{"t",1,1,DeltaOp::kUpdate,row(30)}});
+  CHECK(limited.current_manifest()->tables.empty());
+  CHECK(limited.memory_pool().oom_rejections() && before->tables.at("t")->total_live_rows == 1);
+  before.reset();
+  limited.invalidate_all_tables();
+  CHECK(limited.memory_pool().used_bytes() == 0);
+  limited.register_table(t);
+  CHECK(apply(limited, {{"t",0,2,DeltaOp::kInsert,row(40)}}) > failed);
+  CHECK(limited.current_manifest()->tables.at("t")->total_live_rows == 1);
+
+  LtapStore tight(4 * kPageAlign + 1024);
+  tight.register_table(t);
+  tight.ingest_initial_rows("t", {1}, {row(10)});
+  apply(tight, {{"t",0,2,DeltaOp::kInsert,row(20)}});
+  tight.compact_now();
+  CHECK(tight.memory_pool().oom_rejections() > 0);
+  CHECK(tight.current_manifest()->tables.at("t")->segments.size() == 2);
+  apply(tight, {{"t",2,0,DeltaOp::kDelete,{}}});
+  CHECK(tight.current_manifest()->tables.at("t")->total_live_rows == 1);
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_micro_sliced_groups(build_dir);
@@ -993,6 +1113,7 @@ int main(int argc, char** argv) {
   test_row_identity();
   test_sql_capture(build_dir);
   test_segment_deletes();
+  test_snapshot_reclamation(build_dir);
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();
@@ -1000,7 +1121,7 @@ int main(int argc, char** argv) {
   test_savepoint_and_rollback_stack();
   test_end_to_end_plugin_swap(build_dir + "/libltap_duckdb.dylib", "duckdb");
 
-  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/plugins/datafusion/target/release/libltap_datafusion.dylib";
+  std::string df_plugin = datafusion_plugin();
   if (std::filesystem::exists(df_plugin)) {
     test_end_to_end_plugin_swap(df_plugin, "datafusion");
   }

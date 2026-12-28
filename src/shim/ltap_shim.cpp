@@ -280,7 +280,6 @@ int LtapStmt::execute_olap() {
 
   for (const auto& [idx, v] : bindings_) prev_bind_types_[idx] = v.type;
 
-  EpochManager::ReadGuard ebr_guard(conn_.store().epoch_manager());
   pinned_manifest_ = manifest;
   auto& snap = snapshot_;
   snap.snapshot_lsn = manifest->snapshot_lsn;
@@ -314,9 +313,13 @@ int LtapStmt::execute_olap() {
 int LtapStmt::step() {
   if (!is_olap_) return conn_.step_native(sqlite_stmt_, effects_);
 
+  if (exhausted_) return SQLITE_DONE;
   if (!olap_executed_) {
     int rc = execute_olap();
-    if (rc != SQLITE_OK) return rc;
+    if (rc != SQLITE_OK) {
+      release_arrow_state();
+      return rc;
+    }
     if (!is_olap_) return conn_.step_native(sqlite_stmt_, effects_);
   }
 
@@ -331,8 +334,15 @@ int LtapStmt::step() {
     batch_active_ = false;
     cur_row_in_batch_ = -1;
     std::memset(&cur_batch_, 0, sizeof(cur_batch_));
-    if (stream_.get_next(&stream_, &cur_batch_) != 0) return SQLITE_ERROR;
-    if (!cur_batch_.release) return SQLITE_DONE;
+    if (stream_.get_next(&stream_, &cur_batch_) != 0) {
+      release_arrow_state();
+      return SQLITE_ERROR;
+    }
+    if (!cur_batch_.release) {
+      release_arrow_state();
+      exhausted_ = true;
+      return SQLITE_DONE;
+    }
     batch_active_ = true;
     if (cur_batch_.length > 0) {
       cur_row_in_batch_ = 0;
@@ -346,6 +356,7 @@ int LtapStmt::reset() {
     return sqlite_stmt_ ? sqlite3_reset(sqlite_stmt_) : SQLITE_OK;
   }
   release_arrow_state();
+  exhausted_ = false;
   bind_types_changed_ = false;
   return SQLITE_OK;
 }
