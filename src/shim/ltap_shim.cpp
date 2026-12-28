@@ -54,15 +54,41 @@ ValueType infer_declared_type(const char* decl) {
   if (!decl) return ValueType::kNull;
   std::string u = upper_trim(decl);
   if (u.find("INT") != std::string::npos) return ValueType::kInt64;
-  if (u.find("REAL") != std::string::npos || u.find("FLOA") != std::string::npos ||
-      u.find("DOUB") != std::string::npos || u.find("DEC") != std::string::npos ||
-      u.find("NUM") != std::string::npos)
-    return ValueType::kDouble;
   if (u.find("CHAR") != std::string::npos || u.find("CLOB") != std::string::npos ||
       u.find("TEXT") != std::string::npos || u.find("DATE") != std::string::npos)
     return ValueType::kText;
   if (u.find("BLOB") != std::string::npos) return ValueType::kBlob;
+  if (u.find("REAL") != std::string::npos || u.find("FLOA") != std::string::npos ||
+      u.find("DOUB") != std::string::npos)
+    return ValueType::kDouble;
+  // NUMERIC affinity (including DECIMAL) can retain exact 64-bit integers.
+  // Let the observed storage classes determine the Arrow type.
   return ValueType::kNull;
+}
+
+// The store contains main tables only. TEMP names belong to a connection
+// and can change between prepare and step without changing the manifest.
+void check_temp_schema(sqlite3* db, RouteResult& route) {
+  if (route.decision != RouteDecision::kRouteToOlap || !db ||
+      sqlite3_db_readonly(db, "temp") < 0) return;
+
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT name FROM temp.sqlite_schema WHERE type IN ('table','view')";
+  int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+  if (rc == SQLITE_OK) {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      if (!name || std::any_of(route.referenced_tables.begin(), route.referenced_tables.end(),
+                               [name](const auto& t) { return sqlite3_stricmp(name, t.c_str()) == 0; }))
+        break;
+    }
+  }
+  sqlite3_finalize(stmt);
+  // Both a match and a failed catalog read require SQLite name resolution.
+  if (rc != SQLITE_DONE) {
+    route.decision = RouteDecision::kFallbackToSqlite;
+    route.reason = FallbackReason::kTempSchema;
+  }
 }
 
 }  // namespace
@@ -160,6 +186,7 @@ int LtapStmt::prepare() {
   bool ext_writer = conn_.is_external_writer_detected();
 
   route_ = conn_.router().route(sql_, *manifest, dirty, ext_writer, caps);
+  check_temp_schema(conn_.raw_db(), route_);
   // Guard 10 (Index-Aware Cost Guard): If SQLite's EXPLAIN QUERY PLAN uses a B-tree SEARCH
   // with zero SCAN nodes (point lookup, PK range, partial index seek, expression index seek,
   // or indexed MIN/MAX single-probe), stay on SQLite to guarantee 0 index regressions!
@@ -260,6 +287,7 @@ int LtapStmt::execute_olap() {
   const bool caught_up = manifest->snapshot_lsn >= target;
   auto current = conn_.router().route(sql_, *manifest, conn_.is_in_dirty_transaction(),
                                       conn_.is_external_writer_detected(), conn_.plugin()->caps.capability_flags);
+  check_temp_schema(conn_.raw_db(), current);
   if (bind_types_changed_ || !caught_up || current.decision != RouteDecision::kRouteToOlap) {
     is_olap_ = false;
     route_.decision = RouteDecision::kFallbackToSqlite;
@@ -524,8 +552,7 @@ int LtapConnection::authorize(void* ctx, int op, const char* first, const char* 
     effects->savepoint_op = first;
     effects->name = second;
   } else if (op == SQLITE_ALTER_TABLE || op == SQLITE_DROP_TABLE ||
-             op == SQLITE_DROP_VTABLE || op == SQLITE_CREATE_TEMP_TABLE ||
-             op == SQLITE_CREATE_TEMP_VIEW || op == SQLITE_ATTACH || op == SQLITE_DETACH) {
+             op == SQLITE_DROP_VTABLE || op == SQLITE_ATTACH || op == SQLITE_DETACH) {
     effects->invalidate = true;
   }
   return SQLITE_OK;
