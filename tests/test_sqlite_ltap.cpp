@@ -87,10 +87,10 @@ void test_epoch_based_reclamation() {
     CHECK(ebr.try_reclaim() == 0);
     CHECK(freed.load() == 0);
   }
-  // Reader released; global epoch is 3, retired at 2 < 3 -> must reclaim!
-  CHECK(ebr.try_reclaim() == 1);
+  // Reader released; ~ReadGuard() automatically drains retired items on guard exit!
   CHECK(freed.load() == 1);
   CHECK(ebr.reclaimed_total() == 1);
+  CHECK(ebr.try_reclaim() == 0);
 }
 
 void test_bitpacking_roundtrip() {
@@ -647,6 +647,465 @@ void test_all_sqlite_features_and_eqp_index_guard(const std::string& build_dir) 
   std::filesystem::remove(db_path + "-shm");
 }
 
+void test_mvcc_delete_vector_and_stream(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  TableSchema ts;
+  ts.name = "orders";
+  ts.columns = {{"id", ValueType::kInt64}, {"amt", ValueType::kDouble}, {"tag", ValueType::kText}};
+  store->register_table(ts);
+
+  // Helper to scan ArrowArrayStream and collect total rows, sum(id), sum(amt), null count of tag, and batch data ptrs
+  struct StreamSummary {
+    int64_t rows = 0;
+    int64_t sum_id = 0;
+    double sum_amt = 0.0;
+    int64_t tag_nulls = 0;
+    int64_t batches = 0;
+    std::vector<const void*> col0_ptrs;
+    std::vector<std::string> tags;
+  };
+  auto scan_orders = [&](uint64_t lsn, bool collect_tags = false) -> StreamSummary {
+    StreamSummary out;
+    ArrowArrayStream stream{};
+    CHECK(store->export_table_arrow_stream("orders", lsn, &stream) == 0);
+    ArrowSchema schema{};
+    CHECK(stream.get_schema(&stream, &schema) == 0);
+    CHECK(schema.n_children == 3);
+    while (true) {
+      ArrowArray batch{};
+      CHECK(stream.get_next(&stream, &batch) == 0);
+      if (!batch.release) break;
+      CHECK(batch.length > 0);  // Never emit 0-row batches!
+      ++out.batches;
+      out.rows += batch.length;
+      out.col0_ptrs.push_back(batch.children[0]->buffers[1]);
+      const auto* ids = static_cast<const int64_t*>(batch.children[0]->buffers[1]);
+      const auto* amts = static_cast<const double*>(batch.children[1]->buffers[1]);
+      const auto* tag_bm = static_cast<const uint8_t*>(batch.children[2]->buffers[0]);
+      const auto* tag_offs = static_cast<const int32_t*>(batch.children[2]->buffers[1]);
+      const auto* tag_data = static_cast<const char*>(batch.children[2]->buffers[2]);
+      out.tag_nulls += batch.children[2]->null_count;
+      for (int64_t r = 0; r < batch.length; ++r) {
+        out.sum_id += ids[r];
+        out.sum_amt += amts[r];
+        if (collect_tags && tag_bm && ((tag_bm[r >> 3] >> (r & 7)) & 1u)) {
+          out.tags.emplace_back(tag_data + tag_offs[r],
+                                static_cast<size_t>(tag_offs[r + 1] - tag_offs[r]));
+        }
+      }
+      batch.release(&batch);
+    }
+    schema.release(&schema);
+    stream.release(&stream);
+    return out;
+  };
+
+  // 1. Ingest 1,000 initial rows at LSN 1
+  std::vector<int64_t> rids(1000);
+  std::vector<std::vector<RowValue>> rows(1000);
+  for (int i = 0; i < 1000; ++i) {
+    rids[i] = i + 1;
+    rows[i] = {RowValue::make_int(i + 1), RowValue::make_double(10.0),
+               (i % 10 == 0) ? RowValue::make_null() : RowValue::make_text("t" + std::to_string(i + 1))};
+  }
+  store->ingest_initial_rows("orders", rids, rows, 1);
+
+  // Pin snapshot at LSN 1 before any mutations
+  SnapshotPin pin_lsn1 = store->pin_current_snapshot();
+  CHECK(pin_lsn1.snapshot_lsn() == 1);
+
+  // Clean segment zero-copy check: exported buffer pointer MUST equal base segment's data pointer
+  const void* base_col0_ptr = store->current_manifest()->tables.at("orders")->segments[0]->base->columns[0]->data;
+  auto s1 = scan_orders(1);
+  CHECK(s1.rows == 1000);
+  CHECK(std::fabs(s1.sum_amt - 10000.0) < 1e-6);
+  CHECK(s1.tag_nulls == 100);
+  CHECK(s1.batches == 1 && s1.col0_ptrs[0] == base_col0_ptr);
+
+  // 2. Commit DELETE rowid=1 + UPDATE rowid=2 (amt=50.0) WITHOUT calling compact_now()
+  CommittedBatch b2;
+  b2.deltas.push_back(RowDelta{"orders", 1, 1, DeltaOp::kDelete, {}, 1});
+  b2.deltas.push_back(RowDelta{"orders", 2, 2, DeltaOp::kUpdate,
+                               {RowValue::make_int(2), RowValue::make_double(50.0), RowValue::make_text("upd2")}, 1});
+  uint64_t lsn2 = store->enqueue_committed_batch(b2);
+  CHECK(store->wait_for_lsn(lsn2, 2000));
+  CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == 999);
+
+  // Pre-compaction stream at lsn2 MUST exclude deleted rowid=1 and stale rowid=2!
+  auto s2_first = scan_orders(lsn2);
+  CHECK(s2_first.rows == 999);
+  CHECK(std::fabs(s2_first.sum_amt - 10030.0) < 1e-6);  // 998*10 + 50
+  CHECK(s2_first.tag_nulls == 99);  // rowid=1 had NULL tag
+  CHECK(s2_first.batches == 2);
+  CHECK(s2_first.col0_ptrs[0] != base_col0_ptr);  // filtered L1
+
+  // Zero-double-processing cache hit check: second scan at lsn2 MUST return exact same cached pointer!
+  auto s2_second = scan_orders(lsn2);
+  CHECK(s2_second.rows == 999);
+  CHECK(s2_second.col0_ptrs[0] == s2_first.col0_ptrs[0]);  // 100% zero-copy cache hit!
+
+  // 3. Pure-INSERT batch at lsn3: dirty L1 SegmentEntry is shared, so cached_filtered survives!
+  CommittedBatch b3;
+  b3.deltas.push_back(RowDelta{"orders", 0, 1001, DeltaOp::kInsert,
+                               {RowValue::make_int(1001), RowValue::make_double(25.0), RowValue::make_text("ins1001")}, 1});
+  uint64_t lsn3 = store->enqueue_committed_batch(b3);
+  CHECK(store->wait_for_lsn(lsn3, 2000));
+  CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == 1000);
+  auto s3 = scan_orders(lsn3);
+  CHECK(s3.rows == 1000);
+  CHECK(std::fabs(s3.sum_amt - 10055.0) < 1e-6);
+  CHECK(s3.col0_ptrs[0] == s2_first.col0_ptrs[0]);  // L1 cached_filtered survived pure INSERT!
+
+  // 4. Intra-batch delta coalescing:
+  //    - UPDATE rowid=3 twice in one batch (latest amt=77.0 must win)
+  //    - INSERT rowid=2000 then DELETE rowid=2000 in one batch (must not appear)
+  //    - DELETE rowid=4 then INSERT rowid=4 (rowid reuse! amt=88.0 must be live!)
+  //    - UPDATE changing rowid 5 -> 5000 (amt=99.0)
+  //    - DELETE rowid=1001 (deletes the ONLY row in L0 segment from b3 -> O(1) skip!)
+  CommittedBatch b4;
+  b4.deltas.push_back(RowDelta{"orders", 3, 3, DeltaOp::kUpdate,
+                               {RowValue::make_int(3), RowValue::make_double(66.0), RowValue::make_text("stale")}, 1});
+  b4.deltas.push_back(RowDelta{"orders", 3, 3, DeltaOp::kUpdate,
+                               {RowValue::make_int(3), RowValue::make_double(77.0), RowValue::make_text("latest3")}, 2});
+  b4.deltas.push_back(RowDelta{"orders", 0, 2000, DeltaOp::kInsert,
+                               {RowValue::make_int(2000), RowValue::make_double(999.0), RowValue::make_text("ephemeral")}, 3});
+  b4.deltas.push_back(RowDelta{"orders", 2000, 2000, DeltaOp::kDelete, {}, 4});
+  b4.deltas.push_back(RowDelta{"orders", 4, 4, DeltaOp::kDelete, {}, 5});
+  b4.deltas.push_back(RowDelta{"orders", 0, 4, DeltaOp::kInsert,
+                               {RowValue::make_int(4), RowValue::make_double(88.0), RowValue::make_text("reused4")}, 6});
+  b4.deltas.push_back(RowDelta{"orders", 5, 5000, DeltaOp::kUpdate,
+                               {RowValue::make_int(5000), RowValue::make_double(99.0), RowValue::make_text("moved5000")}, 7});
+  b4.deltas.push_back(RowDelta{"orders", 1001, 1001, DeltaOp::kDelete, {}, 8});
+  uint64_t lsn4 = store->enqueue_committed_batch(b4);
+  CHECK(store->wait_for_lsn(lsn4, 2000));
+  // Live rows: 1000 - 1 (deleted 1001) = 999.
+  // Sum: 10055 - 25 (del 1001) - 10 + 77 (upd 3) - 10 + 88 (del+ins 4) - 10 + 99 (move 5->5000) = 10264.0
+  CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == 999);
+  auto s4 = scan_orders(lsn4);
+  CHECK(s4.rows == 999);
+  CHECK(std::fabs(s4.sum_amt - 10264.0) < 1e-6);
+
+  // 5. Multiple cross-batch updates then delete on same rowid (total_live_rows must stay exact)
+  CommittedBatch b5;
+  b5.deltas.push_back(RowDelta{"orders", 2, 2, DeltaOp::kUpdate,
+                               {RowValue::make_int(2), RowValue::make_double(60.0), RowValue::make_text("upd2_v2")}, 1});
+  uint64_t lsn5 = store->enqueue_committed_batch(b5);
+  CHECK(store->wait_for_lsn(lsn5, 2000));
+  CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == 999);
+  CommittedBatch b6;
+  b6.deltas.push_back(RowDelta{"orders", 2, 2, DeltaOp::kDelete, {}, 1});
+  uint64_t lsn6 = store->enqueue_committed_batch(b6);
+  CHECK(store->wait_for_lsn(lsn6, 2000));
+  CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == 998);
+  auto s6 = scan_orders(lsn6);
+  CHECK(s6.rows == 998);
+  CHECK(std::fabs(s6.sum_amt - (10264.0 - 50.0)) < 1e-6);
+
+  // 6. Compaction + Pinned Historical Snapshot Isolation:
+  //    compact_now() replaces latest manifest, yet pin_lsn1 MUST still see exact LSN 1 (1000 rows, 10000.0)!
+  store->compact_now("orders");
+  CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == 998);
+  auto s6_compacted = scan_orders(lsn6);
+  CHECK(s6_compacted.rows == 998);
+  CHECK(std::fabs(s6_compacted.sum_amt - (10264.0 - 50.0)) < 1e-6);
+
+  auto s1_still_pinned = scan_orders(pin_lsn1.snapshot_lsn());
+  CHECK(s1_still_pinned.rows == 1000);
+  CHECK(std::fabs(s1_still_pinned.sum_amt - 10000.0) < 1e-6);
+  pin_lsn1.release();
+
+  // Fail-closed on unknown/evicted snapshot_lsn
+  ArrowArrayStream bad_stream{};
+  CHECK(store->export_table_arrow_stream("orders", 999999, &bad_stream) != 0);
+
+  // 7. Cross-segment schema vs physical type coercion (INT64 -> DOUBLE and all-NULL -> TEXT)
+  TableSchema coerce_ts;
+  coerce_ts.name = "mixed_num";
+  coerce_ts.columns = {{"v", ValueType::kNull}, {"note", ValueType::kNull}};
+  store->register_table(coerce_ts);
+  store->ingest_initial_rows("mixed_num", {1, 2},
+                             {{RowValue::make_int(10), RowValue::make_null()},
+                              {RowValue::make_int(20), RowValue::make_null()}},
+                             100);
+  CommittedBatch cb_real;
+  cb_real.deltas.push_back(RowDelta{"mixed_num", 0, 3, DeltaOp::kInsert,
+                                    {RowValue::make_double(30.5), RowValue::make_text("ok")}, 1});
+  uint64_t lsn_real = store->enqueue_committed_batch(cb_real);
+  CHECK(store->wait_for_lsn(lsn_real, 2000));
+  {
+    ArrowArrayStream ms{};
+    CHECK(store->export_table_arrow_stream("mixed_num", lsn_real, &ms) == 0);
+    ArrowSchema msc{};
+    CHECK(ms.get_schema(&ms, &msc) == 0);
+    CHECK(msc.children[0]->format[0] == 'g');
+    CHECK(msc.children[1]->format[0] == 'u');
+    double sum_v = 0.0;
+    int64_t total_r = 0;
+    int64_t note_nulls = 0;
+    while (true) {
+      ArrowArray mb{};
+      CHECK(ms.get_next(&ms, &mb) == 0);
+      if (!mb.release) break;
+      CHECK(mb.children[1]->n_buffers == 3);
+      const auto* dv = static_cast<const double*>(mb.children[0]->buffers[1]);
+      for (int64_t r = 0; r < mb.length; ++r) sum_v += dv[r];
+      note_nulls += mb.children[1]->null_count;
+      total_r += mb.length;
+      mb.release(&mb);
+    }
+    CHECK(total_r == 3);
+    CHECK(std::fabs(sum_v - 60.5) < 1e-6);
+    CHECK(note_nulls == 2);
+    msc.release(&msc);
+    ms.release(&ms);
+  }
+
+  // 8. Multi-block (> 32,768 rows) SegmentDeleteMask test (clean block 0 + dirty block 1)
+  TableSchema big_ts;
+  big_ts.name = "big_tbl";
+  big_ts.columns = {{"k", ValueType::kInt64}};
+  store->register_table(big_ts);
+  constexpr int64_t kBigN = 40000;
+  std::vector<int64_t> big_rids(kBigN);
+  std::vector<std::vector<RowValue>> big_rows(kBigN);
+  for (int64_t i = 0; i < kBigN; ++i) {
+    big_rids[static_cast<size_t>(i)] = i + 1;
+    big_rows[static_cast<size_t>(i)] = {RowValue::make_int(i + 1)};
+  }
+  store->ingest_initial_rows("big_tbl", big_rids, big_rows, 200);
+  CommittedBatch big_del;
+  big_del.deltas.push_back(RowDelta{"big_tbl", 35000, 35000, DeltaOp::kDelete, {}, 1});
+  uint64_t big_lsn = store->enqueue_committed_batch(big_del);
+  CHECK(store->wait_for_lsn(big_lsn, 2000));
+  {
+    ArrowArrayStream bs{};
+    CHECK(store->export_table_arrow_stream("big_tbl", big_lsn, &bs) == 0);
+    int64_t cnt = 0, sum = 0;
+    while (true) {
+      ArrowArray bb{};
+      CHECK(bs.get_next(&bs, &bb) == 0);
+      if (!bb.release) break;
+      const auto* kv = static_cast<const int64_t*>(bb.children[0]->buffers[1]);
+      for (int64_t r = 0; r < bb.length; ++r) sum += kv[r];
+      cnt += bb.length;
+      bb.release(&bb);
+    }
+    CHECK(cnt == kBigN - 1);
+    CHECK(sum == (kBigN * (kBigN + 1)) / 2 - 35000);
+    bs.release(&bs);
+  }
+
+  // 9. End-to-end OLAP query through DuckDB plugin BEFORE compact_now()
+  {
+    std::string db_path = "/tmp/test_ltap_mvcc_precompact.db";
+    std::filesystem::remove(db_path);
+    std::filesystem::remove(db_path + "-wal");
+    std::filesystem::remove(db_path + "-shm");
+    auto e2e_store = std::make_shared<LtapStore>();
+    RouterConfig rcfg;
+    rcfg.min_rows_for_olap = 100;
+    rcfg.enable_eqp_index_guard = false;
+    LtapConnection conn(db_path, e2e_store, rcfg);
+    CHECK(conn.open() == SQLITE_OK);
+    std::string err;
+    CHECK(conn.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+    CHECK(conn.exec("CREATE TABLE acct (id INTEGER, amt REAL);") == SQLITE_OK);
+    CHECK(conn.exec("BEGIN;") == SQLITE_OK);
+    for (int i = 1; i <= 500; ++i) {
+      CHECK(conn.exec("INSERT INTO acct VALUES (" + std::to_string(i) + ", 10.0);") == SQLITE_OK);
+    }
+    CHECK(conn.exec("COMMIT;") == SQLITE_OK);
+    CHECK(conn.sync_existing_tables() == SQLITE_OK);
+
+    // Enqueue DELETE + UPDATE directly to Plane 1 WITHOUT compact_now()
+    CommittedBatch mut;
+    mut.deltas.push_back(RowDelta{"acct", 1, 1, DeltaOp::kDelete, {}, 1});
+    mut.deltas.push_back(RowDelta{"acct", 2, 2, DeltaOp::kUpdate,
+                                  {RowValue::make_int(2), RowValue::make_double(100.0)}, 1});
+    uint64_t mlsn = e2e_store->enqueue_committed_batch(mut);
+    CHECK(e2e_store->wait_for_lsn(mlsn, 2000));
+
+    auto st = conn.prepare("SELECT COUNT(*), SUM(amt) FROM acct;");
+    CHECK(st->routed_to_olap());
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(st->column_int64(0) == 499);
+    CHECK(std::fabs(st->column_double(1) - 5080.0) < 1e-6);  // 498*10 + 100
+    st.reset();
+    conn.close();
+    std::filesystem::remove(db_path);
+    std::filesystem::remove(db_path + "-wal");
+    std::filesystem::remove(db_path + "-shm");
+  }
+}
+
+void test_native_wal_parity_temp_alias_and_lifetimes(const std::string& build_dir) {
+  // 1. MemoryPool overflow guard & LoadedPlugin::load error path (dlerror single-call fix)
+  {
+    MemoryPool mp(1024 * 1024);
+    CHECK(mp.allocate_aligned(SIZE_MAX, kPageAlign) == nullptr);
+    CHECK(mp.oom_rejections() == 1);
+    LoadedPlugin bad_plugin;
+    std::string dl_err;
+    CHECK(!bad_plugin.load("/nonexistent/plugin_does_not_exist.dylib", "{}", dl_err));
+    CHECK(!dl_err.empty());
+  }
+
+  // 2. ArrowArrayStream + ArrowArray outliving LtapStore (shared_ptr<MemoryPool> safety)
+  {
+    ArrowArrayStream stream{};
+    ArrowArray batch{};
+    {
+      auto temp_store = std::make_shared<LtapStore>();
+      TableSchema ts;
+      ts.name = "ephem";
+      ts.columns = {{"k", ValueType::kInt64}};
+      temp_store->register_table(ts);
+      temp_store->ingest_initial_rows("ephem", {1, 2, 3},
+                                      {{RowValue::make_int(11)}, {RowValue::make_int(22)}, {RowValue::make_int(33)}},
+                                      1);
+      CHECK(temp_store->export_table_arrow_stream("ephem", 1, &stream) == 0);
+      CHECK(stream.get_next(&stream, &batch) == 0);
+      CHECK(batch.release != nullptr && batch.length == 3);
+    }  // temp_store destroyed here!
+    const auto* vals = static_cast<const int64_t*>(batch.children[0]->buffers[1]);
+    CHECK(vals[0] == 11 && vals[1] == 22 && vals[2] == 33);
+    batch.release(&batch);
+    stream.release(&stream);
+  }
+
+  // 3. Live SQLite WAL capture (INSERT/UPDATE/DELETE), savepoints, rollback, TEMP shadowing,
+  //    explicit `rowid` column alias, and shared-store second connection strict_ryow.
+  std::string db_path = "/tmp/test_ltap_wal_parity.db";
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 50;
+  cfg.strict_ryow = true;
+  cfg.enable_eqp_index_guard = false;
+
+  LtapConnection conn1(db_path, store, cfg);
+  CHECK(conn1.open() == SQLITE_OK);
+  std::string err;
+  CHECK(conn1.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+
+  CHECK(conn1.exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amt REAL, note TEXT);") == SQLITE_OK);
+  CHECK(conn1.exec("CREATE TABLE ralias (rowid TEXT, v INTEGER);") == SQLITE_OK);
+  CHECK(conn1.exec("BEGIN;") == SQLITE_OK);
+  for (int i = 1; i <= 100; ++i) {
+    CHECK(conn1.exec("INSERT INTO ledger VALUES (" + std::to_string(i) + ", 10.0, 'n" +
+                     std::to_string(i) + "');") == SQLITE_OK);
+    CHECK(conn1.exec("INSERT INTO ralias VALUES ('r" + std::to_string(i) + "', " +
+                     std::to_string(i) + ");") == SQLITE_OK);
+  }
+  CHECK(conn1.exec("COMMIT;") == SQLITE_OK);
+  CHECK(conn1.sync_existing_tables() == SQLITE_OK);
+
+  // Explicit `rowid` column alias must sync via `_rowid_` and accelerate cleanly!
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(v) FROM ralias;");
+    CHECK(st->routed_to_olap());
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(st->column_int64(0) == 100 && st->column_int64(1) == 5050);
+  }
+
+  // Live WAL transaction with savepoint rollback + surviving UPDATE/DELETE/INSERT + BLOB/NULL
+  CHECK(conn1.exec("BEGIN;") == SQLITE_OK);
+  CHECK(conn1.exec("DELETE FROM ledger WHERE id = 1;") == SQLITE_OK);
+  CHECK(conn1.exec("UPDATE ledger SET amt = 50.0, note = NULL WHERE id = 2;") == SQLITE_OK);
+  CHECK(conn1.exec("SAVEPOINT sp1;") == SQLITE_OK);
+  CHECK(conn1.exec("INSERT INTO ledger VALUES (999, 9999.0, 'rolled_back');") == SQLITE_OK);
+  CHECK(conn1.exec("ROLLBACK TO sp1;") == SQLITE_OK);
+  CHECK(conn1.exec("RELEASE sp1;") == SQLITE_OK);
+  CHECK(conn1.exec("INSERT INTO ledger VALUES (101, 25.0, 'new101');") == SQLITE_OK);
+  CHECK(conn1.exec("COMMIT;") == SQLITE_OK);
+
+  // Authorizer DDL invalidation + OR FAIL partial-statement invalidation + resync
+  {
+    std::string err_msg;
+    CHECK(conn1.exec("INSERT OR FAIL INTO ledger VALUES (200, 1.0, 'ok'), (2, 1.0, 'dup_pk');", &err_msg) != SQLITE_OK);
+    CHECK(!err_msg.empty());
+    CHECK(conn1.exec("DELETE FROM ledger WHERE id = 200;") == SQLITE_OK);
+    CHECK(conn1.sync_existing_tables() == SQLITE_OK);
+  }
+
+  // Expected: 100 - 1 + 1 = 100 rows; sum = 98*10 + 50 + 25 = 1055.0 (BEFORE compact_now!)
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+    CHECK(st->routed_to_olap());
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(st->column_int64(0) == 100);
+    CHECK(std::fabs(st->column_double(1) - 1055.0) < 1e-6);
+    CHECK(st->step() == SQLITE_DONE);
+    // Exhausted statement stays SQLITE_DONE until reset()
+    CHECK(st->step() == SQLITE_DONE);
+  }
+
+  // Shared-store second connection with strict_ryow sees conn1's WAL commit immediately
+  {
+    LtapConnection conn2(db_path, store, cfg);
+    CHECK(conn2.open() == SQLITE_OK);
+    CHECK(conn2.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+    {
+      auto st2 = conn2.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+      CHECK(st2->routed_to_olap());
+      CHECK(st2->step() == SQLITE_ROW);
+      CHECK(st2->column_int64(0) == 100);
+      CHECK(std::fabs(st2->column_double(1) - 1055.0) < 1e-6);
+    }
+    conn2.close();
+  }
+
+  // TEMP table shadowing: prepare before TEMP table exists, create TEMP table, then step -> fallback!
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+    CHECK(st->routed_to_olap());
+    CHECK(conn1.exec("CREATE TEMP TABLE ledger (id INTEGER, amt REAL);") == SQLITE_OK);
+    CHECK(conn1.exec("INSERT INTO temp.ledger VALUES (1, 777.0);") == SQLITE_OK);
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(!st->routed_to_olap());
+    CHECK(st->fallback_reason() == FallbackReason::kTempSchema);
+    CHECK(st->column_int64(0) == 1);
+    CHECK(std::fabs(st->column_double(1) - 777.0) < 1e-6);
+  }
+  CHECK(conn1.exec("DROP TABLE temp.ledger;") == SQLITE_OK);
+
+  // Full transaction rollback must not leak staged deltas into Plane 1
+  CHECK(conn1.exec("BEGIN;") == SQLITE_OK);
+  CHECK(conn1.exec("DELETE FROM ledger WHERE id = 3;") == SQLITE_OK);
+  CHECK(conn1.exec("ROLLBACK;") == SQLITE_OK);
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+    CHECK(st->routed_to_olap());
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(st->column_int64(0) == 100);
+    CHECK(std::fabs(st->column_double(1) - 1055.0) < 1e-6);
+  }
+
+  // DataFusion ABA resync regression check (repeated invalidate + sync must never return stale cache)
+  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/plugins/datafusion/target/release/libltap_datafusion.dylib";
+  if (std::filesystem::exists(df_plugin)) {
+    CHECK(conn1.load_plugin(df_plugin, "{}", err));
+    for (int trial = 1; trial <= 5; ++trial) {
+      double val = 10.0 * trial;
+      CHECK(conn1.exec("UPDATE ledger SET amt = " + std::to_string(val) + ";") == SQLITE_OK);
+      store->invalidate_all_tables();
+      CHECK(conn1.sync_existing_tables() == SQLITE_OK);
+      auto st = conn1.prepare("SELECT SUM(amt) FROM ledger;");
+      CHECK(st->routed_to_olap());
+      CHECK(st->step() == SQLITE_ROW);
+      CHECK(std::fabs(st->column_double(0) - (100.0 * val)) < 1e-6);
+    }
+  }
+
+  conn1.close();
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_memory_pool_and_bump_arena();
@@ -654,6 +1113,7 @@ int main(int argc, char** argv) {
   test_bitpacking_roundtrip();
   test_three_tier_type_guard_and_router();
   test_savepoint_and_rollback_stack();
+  test_mvcc_delete_vector_and_stream(build_dir);
   test_end_to_end_plugin_swap(build_dir + "/libltap_duckdb.dylib", "duckdb");
 
   std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/plugins/datafusion/target/release/libltap_datafusion.dylib";
@@ -662,6 +1122,7 @@ int main(int argc, char** argv) {
   }
   test_route_report_count_distinct_and_null_parity(build_dir);
   test_all_sqlite_features_and_eqp_index_guard(build_dir);
+  test_native_wal_parity_temp_alias_and_lifetimes(build_dir);
   test_metal_uma_zero_copy_vs_neon_simd();
   std::cout << "ALL TESTS PASSED (" << g_pass << " assertions)\n";
   return 0;

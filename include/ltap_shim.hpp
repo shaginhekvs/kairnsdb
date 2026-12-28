@@ -47,13 +47,14 @@ struct TxnDeltaBuffer {
     while (!staged.empty() && staged.back().stmt_seq == cur_stmt_seq) {
       staged.pop_back();
     }
+    has_uncommitted_writes = !staged.empty();
   }
   void push_savepoint(const std::string& name) {
     savepoints.push_back(SavepointMark{name, staged.size()});
   }
   void release_savepoint(const std::string& name) {
     for (auto it = savepoints.rbegin(); it != savepoints.rend(); ++it) {
-      if (it->name == name) {
+      if (sqlite3_stricmp(it->name.c_str(), name.c_str()) == 0) {
         savepoints.erase(std::next(it).base(), savepoints.end());
         return;
       }
@@ -61,9 +62,10 @@ struct TxnDeltaBuffer {
   }
   void rollback_to_savepoint(const std::string& name) {
     for (auto it = savepoints.rbegin(); it != savepoints.rend(); ++it) {
-      if (it->name == name) {
+      if (sqlite3_stricmp(it->name.c_str(), name.c_str()) == 0) {
         staged.resize(it->delta_index);
-        savepoints.erase(std::next(it).base() + 1, savepoints.end());
+        savepoints.erase(it.base(), savepoints.end());
+        has_uncommitted_writes = !staged.empty();
         return;
       }
     }
@@ -73,6 +75,13 @@ struct TxnDeltaBuffer {
     savepoints.clear();
     has_uncommitted_writes = false;
   }
+};
+
+// SQLite supplies decoded savepoint/DDL actions via authorizer at prepare time.
+struct StatementEffects {
+  std::string savepoint_op;
+  std::string name;
+  bool invalidate = false;
 };
 
 class LtapConnection;
@@ -114,14 +123,17 @@ class LtapStmt {
   RouteResult route_;
   bool is_olap_ = false;
   bool olap_executed_ = false;
+  bool exhausted_ = false;
   bool bind_types_changed_ = false;
 
   sqlite3_stmt* sqlite_stmt_ = nullptr;
+  StatementEffects effects_;
   std::unordered_map<int, RowValue> bindings_;
   std::unordered_map<int, ValueType> prev_bind_types_;
 
   // Plane 2 execution handles
   void* compiled_plan_ = nullptr;
+  SnapshotPin active_snapshot_pin_;
   ArrowArrayStream stream_{};
   bool stream_active_ = false;
   ArrowSchema schema_{};
@@ -175,8 +187,21 @@ class LtapConnection {
   }
 
  private:
+  friend class LtapStmt;
+  int prepare_native(const char* sql, sqlite3_stmt** stmt, const char** tail,
+                     StatementEffects& effects);
+  int step_native(sqlite3_stmt* stmt, const StatementEffects& effects);
+  static int authorize(void*, int, const char*, const char*, const char*, const char*);
+  static void on_preupdate(void*, sqlite3*, int, const char*, const char*,
+                           sqlite3_int64, sqlite3_int64);
   static int on_wal_commit(void* ctx, sqlite3* db, const char* db_name, int n_pages);
   static void on_rollback(void* ctx);
+
+  StatementEffects* preparing_ = nullptr;
+  sqlite3_int64 changes_before_ = 0;
+  bool stepping_ = false;
+  bool capture_enabled_ = false;
+  bool capture_failed_ = false;
 
   std::string db_path_;
   sqlite3* db_ = nullptr;

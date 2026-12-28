@@ -23,6 +23,8 @@ const char* fallback_reason_str(FallbackReason r) {
     case FallbackReason::kBackendLacksCapability: return "BACKEND_LACKS_CAPABILITY";
     case FallbackReason::kSqliteIndexFastPath: return "SQLITE_INDEX_FAST_PATH";
     case FallbackReason::kCustomCollationUnsafe: return "CUSTOM_COLLATION_UNSAFE";
+    case FallbackReason::kTempSchema: return "TEMP_SCHEMA";
+    case FallbackReason::kStaleSnapshot: return "STALE_SNAPSHOT";
   }
   return "UNKNOWN";
 }

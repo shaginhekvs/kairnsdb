@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -28,12 +29,16 @@ class MemoryPool {
   void* allocate_aligned(size_t bytes, size_t alignment = kPageAlign) {
     if (bytes == 0) return nullptr;
     if (alignment < sizeof(void*)) alignment = sizeof(void*);
+    if (bytes > SIZE_MAX - (alignment - 1)) {
+      oom_rejections_.fetch_add(1, std::memory_order_relaxed);
+      return nullptr;
+    }
     // Round size up to multiple of alignment so Metal newBufferWithBytesNoCopy succeeds.
     size_t padded = (bytes + alignment - 1) & ~(alignment - 1);
 
     size_t cur = used_.load(std::memory_order_relaxed);
     while (true) {
-      if (cur + padded > hard_limit_) {
+      if (padded > hard_limit_ - cur) {
         oom_rejections_.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
       }
@@ -199,6 +204,7 @@ class EpochManager {
     ~ReadGuard() {
       mgr_.reader_epochs_[slot_].epoch.store(kInactive, std::memory_order_release);
       mgr_.reader_epochs_[slot_].in_use.store(false, std::memory_order_release);
+      mgr_.try_reclaim();
     }
     ReadGuard(const ReadGuard&) = delete;
     ReadGuard& operator=(const ReadGuard&) = delete;
@@ -221,27 +227,24 @@ class EpochManager {
 
   // Reclaims all retired objects strictly older than the minimum active reader epoch.
   size_t try_reclaim() {
-    uint64_t min_active = global_epoch_.load(std::memory_order_acquire);
-    for (const auto& slot : reader_epochs_) {
-      uint64_t e = slot.epoch.load(std::memory_order_acquire);
-      if (e < min_active) min_active = e;
-    }
-
-    std::vector<std::function<void()>> to_delete;
+    std::list<RetiredItem> to_delete;
     {
+      // Serialize the scan with retire() so newly retired items cannot slip past.
       std::lock_guard<std::mutex> lk(retire_mu_);
-      size_t write_idx = 0;
-      for (size_t i = 0; i < retired_.size(); ++i) {
-        if (retired_[i].epoch < min_active) {
-          to_delete.push_back(std::move(retired_[i].deleter));
-        } else {
-          if (write_idx != i) retired_[write_idx] = std::move(retired_[i]);
-          ++write_idx;
+      if (retired_.empty()) return 0;
+      uint64_t min_active = kInactive;
+      for (const auto& slot : reader_epochs_) {
+        uint64_t e = slot.epoch.load(std::memory_order_acquire);
+        if (e < min_active) min_active = e;
+      }
+      for (auto it = retired_.begin(); it != retired_.end();) {
+        auto item = it++;
+        if (item->epoch < min_active) {
+          to_delete.splice(to_delete.end(), retired_, item);
         }
       }
-      retired_.resize(write_idx);
     }
-    for (auto& fn : to_delete) fn();
+    for (auto& item : to_delete) item.deleter();
     reclaimed_total_.fetch_add(to_delete.size(), std::memory_order_relaxed);
     return to_delete.size();
   }
@@ -276,7 +279,7 @@ class EpochManager {
   alignas(64) std::atomic<uint64_t> global_epoch_{1};
   ReaderSlot reader_epochs_[kMaxThreads];
   std::mutex retire_mu_;
-  std::vector<RetiredItem> retired_;
+  std::list<RetiredItem> retired_;
   std::atomic<uint64_t> reclaimed_total_{0};
 };
 
