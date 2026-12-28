@@ -47,6 +47,10 @@ A different consumer receives an error, which must abort the query. Stop all
 callbacks before releasing the stream. Release each returned Arrow batch
 separately. Direct store opens require the current LSN and reject stale requests.
 
+Only main tables enter the shared store. If a connection has a temporary
+table or view that shadows a referenced name, the shim uses SQLite for that
+query. It checks at preparation and again at execution, including after a sync.
+
 Initial synchronization uses SQLite 3.37+ table metadata and an unshadowed
 `rowid`, `_rowid_` or `oid` alias. Tables hiding all three aliases and
 `WITHOUT ROWID` tables remain on SQLite, even when they declare a primary key.

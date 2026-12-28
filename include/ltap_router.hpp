@@ -29,6 +29,7 @@ enum class FallbackReason : uint8_t {
   kSqliteIndexFastPath = 12,
   kCustomCollationUnsafe = 13,
   kStaleSnapshot = 14,
+  kTempSchema = 15,
 };
 
 struct RouteResult {
