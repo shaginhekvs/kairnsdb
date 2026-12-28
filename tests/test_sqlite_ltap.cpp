@@ -834,6 +834,46 @@ void test_pinned_readers() {
   batch.release(&batch);
 }
 
+void test_temp_shadowing(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 1;
+  LtapConnection db(":memory:", store, cfg);
+  CHECK(db.open() == SQLITE_OK);
+  std::string err;
+  CHECK(db.load_plugin(build_dir + "/libkairn_micro.dylib", "{}", err));
+  CHECK(db.exec("CREATE TABLE orders(amount INTEGER); INSERT INTO orders VALUES (800);"
+                "CREATE TABLE other(x INTEGER); INSERT INTO other VALUES (42)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  const char* sql = "SELECT SUM(amount) FROM orders";
+  auto prepared = db.prepare(sql);
+  CHECK(prepared->routed_to_olap());
+  CHECK(db.exec("CREATE TEMP TABLE OrDeRs(amount INTEGER); INSERT INTO temp.orders VALUES (7)") == SQLITE_OK);
+  auto check_local = [](LtapStmt& stmt, int expected) {
+    CHECK(stmt.step() == SQLITE_ROW);
+    CHECK(stmt.column_type(0) == SQLITE_INTEGER && stmt.column_int64(0) == expected);
+    CHECK(!stmt.routed_to_olap());
+    CHECK(stmt.step() == SQLITE_DONE);
+  };
+  check_local(*db.prepare(sql), 7);
+  // Reloading main must not change which table an unqualified name denotes.
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  check_local(*db.prepare(sql), 7);
+  check_local(*prepared, 7);
+  CHECK(prepared->fallback_reason() == FallbackReason::kTempSchema);
+  auto unrelated = db.prepare("SELECT SUM(x) FROM other");
+  CHECK(unrelated->routed_to_olap() && unrelated->step() == SQLITE_ROW);
+  CHECK(unrelated->column_int64(0) == 42);
+  CHECK(unrelated->step() == SQLITE_DONE);
+  CHECK(db.exec("DROP TABLE temp.orders; CREATE TEMP VIEW orders AS SELECT 9 AS amount") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  check_local(*db.prepare(sql), 9);
+  CHECK(db.exec("DROP VIEW temp.orders") == SQLITE_OK);
+  auto restored = db.prepare(sql);
+  CHECK(restored->routed_to_olap() && restored->step() == SQLITE_ROW);
+  CHECK(restored->column_int64(0) == 800);
+}
+
 void test_row_identity() {
   auto store = std::make_shared<LtapStore>();
   LtapConnection db(":memory:", store);
@@ -865,6 +905,7 @@ int main(int argc, char** argv) {
   test_micro_sliced_groups(build_dir);
   test_visible_rows(build_dir);
   test_pinned_readers();
+  test_temp_shadowing(build_dir);
   test_row_identity();
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();

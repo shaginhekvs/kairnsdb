@@ -14,6 +14,7 @@ const char* fallback_reason_str(FallbackReason r) {
     case FallbackReason::kDirtyOpenTransaction: return "DIRTY_OPEN_TXN";
     case FallbackReason::kExternalWriterDetected: return "EXTERNAL_WRITER";
     case FallbackReason::kUnknownTable: return "UNKNOWN_TABLE";
+    case FallbackReason::kTempSchema: return "TEMP_SCHEMA";
     case FallbackReason::kStaleSnapshot: return "STALE_SNAPSHOT";
     case FallbackReason::kWithoutRowidTable: return "WITHOUT_ROWID";
     case FallbackReason::kBelowRowThreshold: return "BELOW_ROW_THRESHOLD";
