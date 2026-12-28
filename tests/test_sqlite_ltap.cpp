@@ -860,12 +860,90 @@ void test_row_identity() {
   }
 }
 
+void test_sql_capture(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 1;
+  cfg.strict_ryow = true;
+  uint64_t nonce;
+  sqlite3_randomness(sizeof(nonce), &nonce);
+  auto path = (std::filesystem::temp_directory_path() /
+               ("ltap-writes-" + std::to_string(nonce) + ".db")).string();
+  LtapConnection db(path, store, cfg);
+  CHECK(db.open() == SQLITE_OK);
+  CHECK(db.exec("CREATE TABLE orders(rowid INTEGER, amount INTEGER UNIQUE);"
+                "INSERT INTO orders VALUES (42,100),(42,300)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  std::string err;
+  CHECK(db.load_plugin(build_dir + "/libkairn_micro.dylib", "{}", err));
+  auto verify = [&](int total, int n) {
+    auto q = db.prepare("SELECT SUM(amount), COUNT(*) FROM orders");
+    CHECK(q->step() == SQLITE_ROW && q->column_int64(0) == total && q->column_int64(1) == n);
+    CHECK(q->step() == SQLITE_DONE);
+    if (sqlite3_compileoption_used("ENABLE_PREUPDATE_HOOK")) CHECK(q->routed_to_olap());
+  };
+  verify(400, 2);
+  CHECK(db.exec("UPDATE orders SET amount=500 WHERE _rowid_=1") == SQLITE_OK);
+  verify(800, 2);
+  if (!db.last_committed_lsn()) {
+    CHECK(store->current_manifest()->tables.empty());
+    db.close();
+    std::filesystem::remove(path);
+    return;
+  }
+  CHECK(db.exec(R"SQL(BEGIN; SAVEPOINT x; UPDATE orders SET amount=200 WHERE _rowid_=1;
+                  SAVEPOINT " x"; UPDATE orders SET amount=400 WHERE _rowid_=1;
+                  ROLLBACK TO X; COMMIT)SQL") == SQLITE_OK);
+  verify(800, 2);
+  auto lsn = db.last_committed_lsn();
+  CHECK(db.exec("BEGIN; UPDATE orders SET amount=600 WHERE _rowid_=1;"
+                "SAVEPOINT \"one two\"; DELETE FROM orders; ROLLBACK TO \"one two\";"
+                "RELEASE \"one two\"; UPDATE orders SET amount=700 WHERE _rowid_=1;") == SQLITE_OK);
+  CHECK(db.last_committed_lsn() == lsn);
+  CHECK(db.exec("INSERT INTO orders VALUES (42,50),(42,300)") == SQLITE_CONSTRAINT);
+  CHECK(db.exec("COMMIT") == SQLITE_OK);
+  verify(1000, 2);
+  CHECK(db.exec("BEGIN; DELETE FROM orders; ROLLBACK") == SQLITE_OK);
+  verify(1000, 2);
+  auto stmt = db.prepare("UPDATE orders SET amount=?, _rowid_=7 WHERE _rowid_=1");
+  CHECK(stmt->bind_int64(1, 200) == SQLITE_OK);
+  CHECK(stmt->step() == SQLITE_DONE);
+  stmt.reset();
+  verify(500, 2);
+  CHECK(db.exec("BEGIN; DELETE FROM orders WHERE _rowid_=7;"
+                "INSERT INTO orders(_rowid_,amount) VALUES(7,400);"
+                "INSERT INTO orders(_rowid_,amount) VALUES(9,900);"
+                "DELETE FROM orders WHERE _rowid_=9; COMMIT") == SQLITE_OK);
+  verify(700, 2);
+  CHECK(db.exec("DELETE FROM orders WHERE _rowid_=7") == SQLITE_OK);
+  verify(300, 1);
+  store->compact_now("orders");
+  verify(300, 1);
+  CHECK(db.exec("INSERT INTO orders VALUES(42,1.5)") == SQLITE_OK);
+  {
+    auto q = db.prepare("SELECT sum(amount) FROM orders");
+    CHECK(q->step() == SQLITE_ROW && q->column_double(0) == 301.5);
+    CHECK(!q->routed_to_olap());
+  }
+  CHECK(db.exec("CREATE TABLE real_values(x REAL) STRICT; INSERT INTO real_values VALUES (2)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  CHECK(db.exec("INSERT INTO real_values VALUES(4)") == SQLITE_OK);
+  {
+    auto q = db.prepare("SELECT SUM(x) FROM real_values");
+    CHECK(q->step() == SQLITE_ROW && q->column_double(0) == 6.0);
+    CHECK(q->routed_to_olap());
+  }
+  db.close();
+  std::filesystem::remove(path);
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_micro_sliced_groups(build_dir);
   test_visible_rows(build_dir);
   test_pinned_readers();
   test_row_identity();
+  test_sql_capture(build_dir);
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();

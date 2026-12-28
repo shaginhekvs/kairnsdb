@@ -50,3 +50,14 @@ separately. Direct store opens require the current LSN and reject stale requests
 Initial synchronization uses SQLite 3.37+ table metadata and an unshadowed
 `rowid`, `_rowid_` or `oid` alias. Tables hiding all three aliases and
 `WITHOUT ROWID` tables remain on SQLite, even when they declare a primary key.
+
+### Capturing SQLite writes
+
+Use the connection's `exec` or prepared statements for writes and transaction
+control. The shim copies row images with SQLite's optional pre-update API,
+tracks savepoints and publishes one batch after the main database WAL commit.
+It folds repeated changes to the same rowid into one final image. Uncommitted
+transactions and stale snapshots use SQLite. Missing hooks, unsupported
+changes or ambiguous partial failures invalidate the analytical copy.
+Re-run `sync_existing_tables()` on an idle connection to rebuild it. Direct
+writes through `raw_db()` and replacing SQLite callbacks bypass this contract.

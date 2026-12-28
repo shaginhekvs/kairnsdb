@@ -166,13 +166,9 @@ RouteResult QueryRouter::route(const std::string& sql,
       return res;
     }
     // Guard 8 (3-Tier Dynamic Typing): Every column in referenced tables must pass static-type soundness
-    for (size_t c = 0; c < snap.schema.columns.size(); ++c) {
-      bool safe = false;
-      snap.resolve_static_type(c, &safe);
-      if (!safe) {
-        res.reason = FallbackReason::kMixedColumnTypeUnsafe;
-        return res;
-      }
+    if (!snap.arrow_layout_compatible()) {
+      res.reason = FallbackReason::kMixedColumnTypeUnsafe;
+      return res;
     }
     if (snap.total_live_rows > max_rows) max_rows = snap.total_live_rows;
   }

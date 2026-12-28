@@ -103,6 +103,7 @@ struct TableSchema {
   bool is_strict = false;
   bool has_custom_collation = false;
   std::vector<ColumnSchema> columns;
+  bool has_generated_columns = false;
 };
 
 // 16 KB page-aligned columnar batch backed by Plane 1 MemoryPool.
@@ -196,6 +197,8 @@ struct TableSnapshot {
   std::vector<int64_t> global_min_i64;
   std::vector<int64_t> global_max_i64;
   size_t total_live_rows = 0;
+
+  bool arrow_layout_compatible() const;
 
   // Checks 3-tier SQLite dynamic typing soundness for column `col_idx`.
   // Returns resolved static Arrow ValueType, or kNull if mixed/unsafe (must fail-closed to SQLite).

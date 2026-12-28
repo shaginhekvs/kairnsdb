@@ -79,6 +79,18 @@ void bitpack_decode_i64(const uint8_t* src, size_t n, int64_t base,
 // ---------------------------------------------------------------------------
 // 3-Tier SQLite Dynamic Typing Soundness Resolution
 // ---------------------------------------------------------------------------
+bool TableSnapshot::arrow_layout_compatible() const {
+  for (size_t i = 0; i < schema.columns.size(); ++i) {
+    bool safe = false;
+    const auto type = resolve_static_type(i, &safe);
+    if (!safe) return false;
+    // A single Arrow stream advertises one layout across all its batches.
+    for (const auto& seg : segments)
+      if (seg->columns[i]->physical_type != type) return false;
+  }
+  return true;
+}
+
 ValueType TableSnapshot::resolve_static_type(size_t col_idx, bool* safe_for_olap) const {
   if (col_idx >= schema.columns.size()) {
     if (safe_for_olap) *safe_for_olap = false;
@@ -375,17 +387,25 @@ void LtapStore::apply_batch_locked(const CommittedBatch& batch) {
 
     std::vector<int64_t> ins_rowids;
     std::vector<std::vector<RowValue>> ins_rows;
+    // Collapse the transaction by physical key. A rowid move touches two
+    // keys, and delete followed by reuse supersedes only older versions.
+    std::unordered_set<int64_t> removed;
+    std::unordered_map<int64_t, const RowDelta*> final_images;
     for (const RowDelta* d : deltas) {
-      if (d->op == DeltaOp::kDelete || d->op == DeltaOp::kUpdate) {
-        // Each committed old image removes one live row. An older watermark
-        // for the same rowid may refer to a superseded version.
-        if (new_snap->total_live_rows) --new_snap->total_live_rows;
-        new_del->mark_deleted(d->old_rowid, batch.lsn - (d->op == DeltaOp::kUpdate));
-      }
-      if (d->op == DeltaOp::kInsert || d->op == DeltaOp::kUpdate) {
-        ins_rowids.push_back(d->new_rowid);
-        ins_rows.push_back(d->new_values);
-      }
+      if (d->op != DeltaOp::kInsert && !final_images.erase(d->old_rowid))
+        removed.insert(d->old_rowid);
+      if (d->op != DeltaOp::kDelete) final_images[d->new_rowid] = d;
+    }
+    for (auto rid : removed) {
+      if (new_snap->total_live_rows) --new_snap->total_live_rows;
+      new_del->mark_deleted(rid, batch.lsn - final_images.count(rid));
+    }
+    for (const RowDelta* d : deltas) {
+      if (d->op == DeltaOp::kDelete) continue;
+      auto last = final_images.find(d->new_rowid);
+      if (last == final_images.end() || last->second != d) continue;
+      ins_rowids.push_back(d->new_rowid);
+      ins_rows.push_back(d->new_values);
     }
     if (!ins_rows.empty()) {
       auto seg = build_segment(new_snap->schema, ins_rowids, ins_rows, batch.lsn, /*bitpack_l1=*/false);
@@ -706,6 +726,7 @@ int LtapStore::c_open_snapshot_stream(void* ctx, const char* table_name,
   if (!m || !table_name || !out_stream || snapshot_lsn != m->snapshot_lsn) return EINVAL;
   auto it = m->tables.find(table_name);
   if (it == m->tables.end()) return ENOENT;
+  if (!it->second->arrow_layout_compatible()) return EINVAL;
   auto* st = new TableArrowStreamState();
   st->snap = it->second;
   out_stream->get_schema = stream_get_schema;
