@@ -37,3 +37,20 @@ SQLite uses manifest (dynamic) typing, whereas Arrow/Substrait require static sc
 1. **Tier 1 (`STRICT` Tables)**: Direct static Arrow mapping.
 2. **Tier 2 (Homogeneous Non-`STRICT`)**: Static compilation if non-`NULL` mask popcount ≤ 1; mixed `INT+REAL` promotes to `fp64` only when zone maps prove $|x| < 2^{53}$.
 3. **Tier 3 (Incompatible Mixed Types)**: Instant fail-closed fallback to Stock SQLite. `NaN` normalizes to `NULL` at ingestion.
+
+### Snapshot and cursor lifetime
+
+Each analytical execution retains one manifest. Its table opens share the same
+row versions even across commits and compaction. Open a separate stream for
+each independent scan. The first thread calling `get_next` owns that cursor.
+A different consumer receives an error, which must abort the query. Stop all
+callbacks before releasing the stream. Release each returned Arrow batch
+separately. Direct store opens require the current LSN and reject stale requests.
+
+Only main tables enter the shared store. If a connection has a temporary
+table or view that shadows a referenced name, the shim uses SQLite for that
+query. It checks at preparation and again at execution, including after a sync.
+
+Initial synchronization uses SQLite 3.37+ table metadata and an unshadowed
+`rowid`, `_rowid_` or `oid` alias. Tables hiding all three aliases and
+`WITHOUT ROWID` tables remain on SQLite, even when they declare a primary key.

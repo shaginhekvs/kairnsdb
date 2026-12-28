@@ -187,9 +187,10 @@ int main(int argc, char** argv) {
     total_sqlite_ms += ms_s;
   }
 
-  // Test fail-closed on complex unsupported query (Tier 4 Hybrid fallback trigger!)
-  auto complex_st = conn.prepare("SELECT grp, COUNT(DISTINCT qty) FROM items GROUP BY grp");
-  bool fail_closed_ok = !complex_st->routed_to_olap();
+  // Micro supports COUNT(DISTINCT). Adding HAVING must still fall back.
+  const std::string grouped = "SELECT grp, COUNT(DISTINCT qty) FROM items GROUP BY grp";
+  bool fail_closed_ok = conn.prepare(grouped)->routed_to_olap() &&
+                        !conn.prepare(grouped + " HAVING COUNT(*) > 1")->routed_to_olap();
 
   // Exercise BETWEEN, string WHERE, 2-col GROUP BY, LIMIT, and error paths for >=90% llvm-cov
   for (const char* extra_sql : {

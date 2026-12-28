@@ -244,6 +244,10 @@ class LtapStore {
                                 uint64_t snapshot_lsn,
                                 ArrowArrayStream* out_stream) const;
 
+  // ctx must be a Manifest pinned by the caller for the lifetime of the token.
+  static int c_open_snapshot_stream(void* ctx, const char* table_name,
+                                    uint64_t snapshot_lsn, ArrowArrayStream* out_stream);
+
   // Static C callback suitable for SnapshotToken::open_table_stream
   static int c_open_table_stream(void* ctx, const char* table_name,
                                  uint64_t snapshot_lsn,
