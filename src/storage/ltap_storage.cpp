@@ -520,6 +520,9 @@ void LtapStore::compact_now(const std::string& table_name) {
   for (auto& [tname, snap_ptr] : next->tables) {
     if (!table_name.empty() && tname != table_name) continue;
     if (snap_ptr->segments.size() <= 1 && snap_ptr->deleted_rowids->empty()) continue;
+    // Rebuilding an unsafe column from its physical buffer can erase the
+    // original type mask and integer bounds that keep the query on SQLite.
+    if (!snap_ptr->arrow_layout_compatible()) continue;
 
     std::vector<int64_t> live_rowids;
     std::vector<std::vector<RowValue>> live_rows;

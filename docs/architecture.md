@@ -47,11 +47,21 @@ A different consumer receives an error, which must abort the query. Stop all
 callbacks before releasing the stream. Release each returned Arrow batch
 separately. Direct store opens require the current LSN and reject stale requests.
 
+Only main tables enter the shared store. If a connection has a temporary
+table or view that shadows a referenced name, the shim uses SQLite for that
+query. It checks at preparation and again at execution, including after a sync.
+
 Initial synchronization uses SQLite 3.37+ table metadata and an unshadowed
 `rowid`, `_rowid_` or `oid` alias. Tables hiding all three aliases and
 `WITHOUT ROWID` tables remain on SQLite, even when they declare a primary key.
 
 ### Capturing SQLite writes
+
+WAL capture preserves the SQLite storage class of NUMERIC and DECIMAL
+values. Only REAL affinity requires restoring integral on-disk values to
+floating point. Tables without a compatible Arrow layout stay on SQLite.
+Compaction skips those tables to preserve their original type and range
+checks until a fresh synchronization.
 
 Use the connection's `exec` or prepared statements for writes and transaction
 control. The shim copies row images with SQLite's optional pre-update API,
