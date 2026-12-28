@@ -19,18 +19,51 @@ std::string upper_trim(const std::string& s) {
   return out;
 }
 
+// The system SQLite library may export preupdate support without declaring
+// the optional API in its SDK headers. Resolve dynamically at runtime.
+struct PreupdateApi {
+  using Callback = void (*)(void*, sqlite3*, int, const char*, const char*,
+                            sqlite3_int64, sqlite3_int64);
+  using Hook = void* (*)(sqlite3*, Callback, void*);
+  using Count = int (*)(sqlite3*);
+  using Value = int (*)(sqlite3*, int, sqlite3_value**);
+  Hook hook = reinterpret_cast<Hook>(dlsym(RTLD_DEFAULT, "sqlite3_preupdate_hook"));
+  Count count = reinterpret_cast<Count>(dlsym(RTLD_DEFAULT, "sqlite3_preupdate_count"));
+  Count blob = reinterpret_cast<Count>(dlsym(RTLD_DEFAULT, "sqlite3_preupdate_blobwrite"));
+  Value value = reinterpret_cast<Value>(dlsym(RTLD_DEFAULT, "sqlite3_preupdate_new"));
+};
+const PreupdateApi preupdate;
+
+RowValue copy_value(sqlite3_value* value) {
+  switch (sqlite3_value_type(value)) {
+    case SQLITE_INTEGER: return RowValue::make_int(sqlite3_value_int64(value));
+    case SQLITE_FLOAT: return RowValue::make_double(sqlite3_value_double(value));
+    case SQLITE_TEXT: {
+      auto p = reinterpret_cast<const char*>(sqlite3_value_text(value));
+      if (!p) throw std::bad_alloc();
+      return RowValue::make_text(std::string(p, static_cast<size_t>(sqlite3_value_bytes(value))));
+    }
+    case SQLITE_BLOB: {
+      auto p = static_cast<const char*>(sqlite3_value_blob(value));
+      return RowValue::make_blob(
+          std::string(p ? p : "", static_cast<size_t>(sqlite3_value_bytes(value))));
+    }
+    default: return RowValue::make_null();
+  }
+}
+
 ValueType infer_declared_type(const char* decl) {
   if (!decl) return ValueType::kNull;
   std::string u = upper_trim(decl);
   if (u.find("INT") != std::string::npos) return ValueType::kInt64;
-  if (u.find("REAL") != std::string::npos || u.find("FLOA") != std::string::npos ||
-      u.find("DOUB") != std::string::npos || u.find("DEC") != std::string::npos ||
-      u.find("NUM") != std::string::npos)
-    return ValueType::kDouble;
   if (u.find("CHAR") != std::string::npos || u.find("CLOB") != std::string::npos ||
       u.find("TEXT") != std::string::npos || u.find("DATE") != std::string::npos)
     return ValueType::kText;
   if (u.find("BLOB") != std::string::npos) return ValueType::kBlob;
+  if (u.find("REAL") != std::string::npos || u.find("FLOA") != std::string::npos ||
+      u.find("DOUB") != std::string::npos)
+    return ValueType::kDouble;
+  // NUMERIC / DECIMAL affinity can retain exact 64-bit integers; let observed types decide.
   return ValueType::kNull;
 }
 
@@ -204,8 +237,7 @@ int LtapStmt::prepare() {
   }
 
   is_olap_ = false;
-  return sqlite3_prepare_v2(conn_.raw_db(), sql_.c_str(),
-                            static_cast<int>(sql_.size()), &sqlite_stmt_, nullptr);
+  return conn_.prepare_native(sql_.c_str(), &sqlite_stmt_, nullptr, effects_);
 }
 
 int LtapStmt::bind_int64(int idx, int64_t val) {
@@ -276,8 +308,7 @@ int LtapStmt::execute_olap() {
     route_.reason = bind_types_changed_ ? FallbackReason::kBindTypeDrift
                   : !caught_up          ? FallbackReason::kStaleSnapshot
                                         : current.reason;
-    int rc = sqlite3_prepare_v2(conn_.raw_db(), sql_.c_str(),
-                                static_cast<int>(sql_.size()), &sqlite_stmt_, nullptr);
+    int rc = conn_.prepare_native(sql_.c_str(), &sqlite_stmt_, nullptr, effects_);
     if (rc != SQLITE_OK) return rc;
     for (const auto& [idx, v] : bindings_) {
       if (v.type == ValueType::kInt64) sqlite3_bind_int64(sqlite_stmt_, idx, v.i64);
@@ -326,15 +357,7 @@ int LtapStmt::execute_olap() {
 }
 
 int LtapStmt::step() {
-  if (!is_olap_) {
-    conn_.txn_buf().begin_statement();
-    int rc = sqlite3_step(sqlite_stmt_);
-    // Saboteur #1: discard statement deltas on constraint/statement rollback errors
-    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
-      conn_.txn_buf().rollback_current_statement();
-    }
-    return rc;
-  }
+  if (!is_olap_) return conn_.step_native(sqlite_stmt_, effects_);
 
   if (exhausted_) return SQLITE_DONE;
   if (!olap_executed_) {
@@ -343,7 +366,7 @@ int LtapStmt::step() {
       release_arrow_state();
       return rc;
     }
-    if (!is_olap_) return sqlite3_step(sqlite_stmt_);
+    if (!is_olap_) return conn_.step_native(sqlite_stmt_, effects_);
   }
 
   while (true) {
@@ -481,25 +504,37 @@ LtapConnection::LtapConnection(const std::string& db_path,
 
 LtapConnection::~LtapConnection() { close(); }
 
-int LtapConnection::on_wal_commit(void* ctx, sqlite3* /*db*/, const char* /*db_name*/,
+int LtapConnection::on_wal_commit(void* ctx, sqlite3* /*db*/, const char* db_name,
                                   int n_pages) {
   auto* self = static_cast<LtapConnection*>(ctx);
   if (!self) return SQLITE_OK;
+  if (db_name && std::strcmp(db_name, "main") != 0) return SQLITE_OK;
+  // SQLite has already committed. Uncertain capture must invalidate OLAP,
+  // never cause a partial replay or turn a successful commit into a retry.
+  if (!self->capture_enabled_ || self->capture_failed_) {
+    self->store_->invalidate_all_tables();
+    self->txn_buf_.clear();
+    self->capture_failed_ = false;
+    return SQLITE_OK;
+  }
   // Saboteur #2: Publish staged deltas strictly post-WAL-append!
   if (!self->txn_buf_.staged.empty()) {
     CommittedBatch batch;
     batch.wal_mx_frame = static_cast<uint64_t>(n_pages);
     batch.deltas = std::move(self->txn_buf_.staged);
-    self->txn_buf_.clear();
     uint64_t lsn = self->store_->enqueue_committed_batch(std::move(batch));
     self->last_committed_lsn_.store(lsn, std::memory_order_release);
   }
+  self->txn_buf_.clear();
   return SQLITE_OK;
 }
 
 void LtapConnection::on_rollback(void* ctx) {
   auto* self = static_cast<LtapConnection*>(ctx);
-  if (self) self->txn_buf_.clear();
+  if (self) {
+    self->txn_buf_.clear();
+    self->capture_failed_ = false;
+  }
 }
 
 int LtapConnection::open() {
@@ -509,6 +544,9 @@ int LtapConnection::open() {
   sqlite3_exec(db_, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nullptr, nullptr, nullptr);
   // Saboteur #5: Disable auto-checkpoint so un-applied WAL frames are never truncated!
   sqlite3_wal_autocheckpoint(db_, 0);
+  sqlite3_set_authorizer(db_, &LtapConnection::authorize, this);
+  capture_enabled_ = preupdate.hook && preupdate.count && preupdate.value && preupdate.blob;
+  if (capture_enabled_) preupdate.hook(db_, &LtapConnection::on_preupdate, this);
   sqlite3_wal_hook(db_, &LtapConnection::on_wal_commit, this);
   sqlite3_rollback_hook(db_, &LtapConnection::on_rollback, this);
 
@@ -538,39 +576,141 @@ bool LtapConnection::load_plugin(const std::string& dylib_path,
   return true;
 }
 
-int LtapConnection::exec(const std::string& sql, std::string* err_out) {
-  std::string u = upper_trim(sql);
-  // Saboteur #1: Intercept SAVEPOINT / RELEASE / ROLLBACK TO
-  if (u.rfind("SAVEPOINT ", 0) == 0) {
-    txn_buf_.push_savepoint(u.substr(10));
-  } else if (u.rfind("RELEASE ", 0) == 0) {
-    std::string sp = u.substr(8);
-    if (sp.rfind("SAVEPOINT ", 0) == 0) sp = sp.substr(10);
-    txn_buf_.release_savepoint(sp);
-  } else if (u.rfind("ROLLBACK TO ", 0) == 0) {
-    std::string sp = u.substr(12);
-    if (sp.rfind("SAVEPOINT ", 0) == 0) sp = sp.substr(10);
-    txn_buf_.rollback_to_savepoint(sp);
+int LtapConnection::authorize(void* ctx, int op, const char* first, const char* second,
+                              const char*, const char*) {
+  auto& self = *static_cast<LtapConnection*>(ctx);
+  auto* effects = self.preparing_;
+  if (!effects) return SQLITE_OK;
+  if (op == SQLITE_SAVEPOINT) {
+    effects->savepoint_op = first ? first : "";
+    effects->name = second ? second : "";
+  } else if (op == SQLITE_ALTER_TABLE || op == SQLITE_DROP_TABLE ||
+             op == SQLITE_DROP_VTABLE || op == SQLITE_ATTACH || op == SQLITE_DETACH) {
+    effects->invalidate = true;
   }
+  return SQLITE_OK;
+}
 
-  auto t0 = std::chrono::steady_clock::now();
-  char* errmsg = nullptr;
-  int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &errmsg);
-  auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                   std::chrono::steady_clock::now() - t0)
-                   .count();
-  if (rc == SQLITE_OK) store_->record_oltp_latency_us(static_cast<uint64_t>(dt_us));
+int LtapConnection::prepare_native(const char* sql, sqlite3_stmt** stmt, const char** tail,
+                                   StatementEffects& effects) {
+  effects = {};
+  preparing_ = &effects;
+  int rc = sqlite3_prepare_v2(db_, sql, -1, stmt, tail);
+  preparing_ = nullptr;
+  return rc;
+}
 
-  if (errmsg) {
-    if (err_out) *err_out = errmsg;
-    sqlite3_free(errmsg);
+void LtapConnection::on_preupdate(void* ctx, sqlite3* db, int op, const char* schema,
+                                  const char* name, sqlite3_int64 before, sqlite3_int64 after) {
+  auto& self = *static_cast<LtapConnection*>(ctx);
+  if (self.capture_failed_ || !schema || std::strcmp(schema, "main") != 0 || !name) return;
+  try {
+    std::string table(name);
+    for (char& c : table) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto m = self.store_->current_manifest();
+    auto it = m->tables.find(table);
+    if (it == m->tables.end()) return;
+    const auto& ts = it->second->schema;
+    if (ts.without_rowid || ts.has_custom_collation) return;
+    if (!self.stepping_ || ts.has_generated_columns || preupdate.blob(db) >= 0 ||
+        preupdate.count(db) != static_cast<int>(ts.columns.size())) {
+      self.capture_failed_ = true;
+      return;
+    }
+    RowDelta d;
+    d.table_name = std::move(table);
+    d.op = op == SQLITE_INSERT ? DeltaOp::kInsert
+         : op == SQLITE_DELETE ? DeltaOp::kDelete
+                               : DeltaOp::kUpdate;
+    if (op != SQLITE_INSERT) d.old_rowid = before;
+    if (op != SQLITE_DELETE) {
+      d.new_rowid = after;
+      for (int i = 0; i < preupdate.count(db); ++i) {
+        sqlite3_value* v = nullptr;
+        if (preupdate.value(db, i, &v) != SQLITE_OK || !v) {
+          self.capture_failed_ = true;
+          return;
+        }
+        // SQLite may store integral REAL values as integers on disk.
+        if (ts.columns[i].declared_type == ValueType::kDouble &&
+            sqlite3_value_type(v) == SQLITE_INTEGER) {
+          d.new_values.push_back(RowValue::make_double(sqlite3_value_double(v)));
+        } else {
+          d.new_values.push_back(copy_value(v));
+        }
+      }
+    }
+    self.txn_buf_.push_delta(std::move(d));
+  } catch (...) {
+    self.capture_failed_ = true;
   }
+}
 
-  // Saboteur #3: VACUUM or ALTER/DROP TABLE invalidates stale rowid-keyed segments
-  if (rc == SQLITE_OK &&
-      (u.rfind("VACUUM", 0) == 0 || u.rfind("ALTER TABLE", 0) == 0 ||
-       u.rfind("DROP TABLE", 0) == 0)) {
+int LtapConnection::step_native(sqlite3_stmt* stmt, const StatementEffects& effects) {
+  if (!stmt) return SQLITE_MISUSE;
+  if (!sqlite3_stmt_busy(stmt)) {
+    txn_buf_.begin_statement();
+    changes_before_ = sqlite3_total_changes64(db_);
+  }
+  if (!capture_enabled_ && !sqlite3_stmt_readonly(stmt)) capture_failed_ = true;
+  stepping_ = true;
+  int rc = sqlite3_step(stmt);
+  stepping_ = false;
+  if (rc == SQLITE_ROW) return rc;
+  if (rc != SQLITE_DONE) {
+    // OR FAIL can preserve a prefix of a failed statement. Avoid guessing
+    // which images survived when SQLite reports partially applied changes.
+    if (!sqlite3_stmt_readonly(stmt) &&
+        (sqlite3_changes(db_) || sqlite3_total_changes64(db_) != changes_before_)) {
+      capture_failed_ = true;
+      if (sqlite3_get_autocommit(db_)) {
+        store_->invalidate_all_tables();
+        capture_failed_ = false;
+      }
+    }
+    txn_buf_.rollback_current_statement();
+    return rc;
+  }
+  if (effects.savepoint_op == "BEGIN") txn_buf_.push_savepoint(effects.name);
+  if (effects.savepoint_op == "RELEASE") txn_buf_.release_savepoint(effects.name);
+  if (effects.savepoint_op == "ROLLBACK") txn_buf_.rollback_to_savepoint(effects.name);
+  // In-memory and non-WAL databases do not fire sqlite3_wal_hook.
+  if (sqlite3_get_autocommit(db_) && (txn_buf_.has_uncommitted_writes || capture_failed_)) {
     store_->invalidate_all_tables();
+    txn_buf_.clear();
+    capture_failed_ = false;
+  }
+  if (effects.invalidate || upper_trim(sqlite3_sql(stmt)).rfind("VACUUM", 0) == 0) {
+    store_->invalidate_all_tables();
+  }
+  return rc;
+}
+
+int LtapConnection::exec(const std::string& sql, std::string* err_out) {
+  auto t0 = std::chrono::steady_clock::now();
+  const char* tail = sql.c_str();
+  int rc = SQLITE_OK;
+  while (*tail) {
+    sqlite3_stmt* stmt = nullptr;
+    StatementEffects effects;
+    rc = prepare_native(tail, &stmt, &tail, effects);
+    if (rc != SQLITE_OK) break;
+    if (!stmt) continue;
+    do {
+      rc = step_native(stmt, effects);
+    } while (rc == SQLITE_ROW);
+    const int finish = sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) break;
+    rc = finish;
+    if (rc != SQLITE_OK) break;
+  }
+  if (rc == SQLITE_OK) {
+    auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+    store_->record_oltp_latency_us(static_cast<uint64_t>(dt_us));
+  } else if (err_out) {
+    *err_out = sqlite3_errmsg(db_);
   }
   return rc;
 }
@@ -740,7 +880,7 @@ bool LtapConnection::is_external_writer_detected() {
 
 bool LtapConnection::is_in_dirty_transaction() const {
   if (!db_) return false;
-  return (sqlite3_get_autocommit(db_) == 0) || txn_buf_.has_uncommitted_writes;
+  return capture_failed_ || (sqlite3_get_autocommit(db_) == 0) || txn_buf_.has_uncommitted_writes;
 }
 
 // The store contains main tables only. TEMP names belong to a connection
