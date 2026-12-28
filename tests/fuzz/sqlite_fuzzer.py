@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
 """
-Grammar-Based SQLite SQL Fuzzer & Differential Oracle (SQLancer TLP/NoREC + 16 SQL Categories).
-Runs 5,200+ randomized & edge-case queries comparing Stock SQLite WAL against Kairn
-(DataFusion Substrait Plane 2 + DuckDB Plane 2 + Kairn-Hybrid fail-closed router).
-
-Verifies:
-  1. 100% Analytical SQL Coverage (native Plane 2 Substrait execution matching Stock SQLite)
-  2. >=90% Overall SQLite SQL Coverage (full SQLite grammar with 0 silent divergences)
-  3. Exact value AND storage-class (NULL / INTEGER / FLOAT / TEXT) parity
-  4. SQLancer TLP & NoREC invariants
-  5. Transactional SAVEPOINT / ROLLBACK TO interleavings
-
-Writes verified report to /Users/keshavsingh/Documents/CodingStuff/kairnsdb/bench/fuzz_coverage_results.json
+Compare SQLite query results with DataFusion and DuckDB using a Python
+model of the router. Run make test-regressions for the native C++ shim
+and SQLite storage-class checks. Save the report under build/.
 """
 
 import json
@@ -29,8 +20,9 @@ from datafusion import substrait as dfs
 import duckdb
 import pyarrow as pa
 
-ROOT = Path("/Users/keshavsingh/Documents/CodingStuff/kairnsdb")
-OUT_JSON = ROOT / "bench/fuzz_coverage_results.json"
+OUT_JSON = Path(__file__).resolve().parents[2] / "build" / "fuzz_coverage_results.json"
+ORACLE_TRIALS = 150
+SAVEPOINT_TRIALS = 50
 
 
 # ============================================================================
@@ -336,16 +328,16 @@ def generate_fuzz_corpus(seed=42):
             sql = f"SELECT c_seg, COUNT(*) FROM customer WHERE UPPER(c_seg) LIKE '{pat}' GROUP BY c_seg ORDER BY c_seg"
         queries.append(("11_string_like", True, True, sql))
 
-    # 12. SQLancer TLP (Ternary Logic Partitioning) — 150 triples = 450 queries
-    for _ in range(150):
+    # 12. SQLancer TLP (Ternary Logic Partitioning), three queries per trial
+    for _ in range(ORACLE_TRIALS):
         bal = round(rng.uniform(0.0, 3000.0), 1)
         p = f"c_bal > {bal}"
         queries.append(("12_sqlancer_tlp", True, True, f"SELECT COUNT(*) FROM customer WHERE ({p})"))
         queries.append(("12_sqlancer_tlp", True, True, f"SELECT COUNT(*) FROM customer WHERE NOT ({p})"))
         queries.append(("12_sqlancer_tlp", True, True, f"SELECT COUNT(*) FROM customer WHERE ({p}) IS NULL"))
 
-    # 13. SQLancer NoREC — 150 pairs = 300 queries
-    for _ in range(150):
+    # 13. SQLancer NoREC, two queries per trial
+    for _ in range(ORACLE_TRIALS):
         q = rng.randint(5, 45)
         pr = round(rng.uniform(50.0, 400.0), 1)
         p = f"l_qty < {q} AND l_price > {pr}"
@@ -419,9 +411,7 @@ def main():
         print(f"[fuzzer] Generated {len(corpus)} queries across 15 grammar & oracle categories.")
 
         stats = defaultdict(lambda: {"total": 0, "olap_passed": 0, "hybrid_passed": 0, "divergences": 0, "errors": []})
-        tlp_checks = 0
         tlp_passed = 0
-        norec_checks = 0
         norec_passed = 0
 
         # Track TLP & NoREC group results
@@ -490,21 +480,19 @@ def main():
             if cat == "12_sqlancer_tlp" and df_rows is not None:
                 tlp_buf.append(df_rows[0][0])
                 if len(tlp_buf) == 3:
-                    tlp_checks += 1
                     if sum(tlp_buf) == total_customers:
                         tlp_passed += 1
                     tlp_buf.clear()
             elif cat == "13_sqlancer_norec" and df_rows is not None:
                 norec_buf.append(df_rows[0][0] or 0)
                 if len(norec_buf) == 2:
-                    norec_checks += 1
                     if norec_buf[0] == norec_buf[1]:
                         norec_passed += 1
                     norec_buf.clear()
 
-        # 16. Transactional SAVEPOINT / ROLLBACK TO interleaving verification (50 trials)
+        # 16. Transactional SAVEPOINT / ROLLBACK TO interleaving verification
         sp_passed = 0
-        for trial in range(50):
+        for trial in range(SAVEPOINT_TRIALS):
             scon.execute("BEGIN;")
             scon.execute("INSERT INTO nation VALUES (?, ?, ?)", (1000 + trial, "TMP_KEEP", 1))
             scon.execute("SAVEPOINT sp1;")
@@ -536,24 +524,30 @@ def main():
         "overall_sqlite_passed": overall_hybrid_passed,
         "overall_sqlite_coverage_pct": round(100.0 * overall_hybrid_passed / overall_total, 2),
         "silent_divergences": total_divergences,
-        "sqlancer_tlp_passed": f"{tlp_passed}/{tlp_checks}",
-        "sqlancer_norec_passed": f"{norec_passed}/{norec_checks}",
-        "savepoint_interleaving_passed": f"{sp_passed}/50",
+        "sqlancer_tlp_passed": f"{tlp_passed}/{ORACLE_TRIALS}",
+        "sqlancer_norec_passed": f"{norec_passed}/{ORACLE_TRIALS}",
+        "savepoint_interleaving_passed": f"{sp_passed}/{SAVEPOINT_TRIALS}",
         "per_category": {k: dict(v) for k, v in sorted(stats.items())},
     }
+    OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
     OUT_JSON.write_text(json.dumps(report, indent=2))
     print(f"\n=== FUZZING SUMMARY ({elapsed_s}s) ===")
     print(f"Total Queries Fuzzed      : {overall_total}")
     print(f"Analytical SQL Coverage   : {analytical_olap_passed}/{analytical_total} ({report['analytical_sql_coverage_pct']}%)")
     print(f"Overall SQLite Coverage   : {overall_hybrid_passed}/{overall_total} ({report['overall_sqlite_coverage_pct']}%)")
     print(f"Silent Divergences        : {total_divergences}")
-    print(f"SQLancer TLP              : {tlp_passed}/{tlp_checks}")
-    print(f"SQLancer NoREC            : {norec_passed}/{norec_checks}")
-    print(f"SAVEPOINT Interleavings   : {sp_passed}/50")
+    print(f"SQLancer TLP              : {tlp_passed}/{ORACLE_TRIALS}")
+    print(f"SQLancer NoREC            : {norec_passed}/{ORACLE_TRIALS}")
+    print(f"SAVEPOINT Interleavings   : {sp_passed}/{SAVEPOINT_TRIALS}")
     for k, v in sorted(stats.items()):
         print(f"  {k:26s}: olap={v['olap_passed']:4d}/{v['total']:4d} | hybrid={v['hybrid_passed']:4d}/{v['total']:4d} | div={v['divergences']}")
         if v["errors"]:
             print(f"     sample err: {v['errors'][0]['err']}")
+
+    # Require every generated oracle trial, even if a backend skipped a query.
+    if (total_divergences or tlp_passed != ORACLE_TRIALS or
+            norec_passed != ORACLE_TRIALS or sp_passed != SAVEPOINT_TRIALS):
+        raise SystemExit(f"SQL checks failed. See {OUT_JSON}")
 
 
 if __name__ == "__main__":

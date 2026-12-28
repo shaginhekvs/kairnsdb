@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -38,7 +39,37 @@ static int g_pass = 0;
 // Set LTAP_DATAFUSION_PLUGIN to exercise the optional Rust build.
 static std::string datafusion_plugin() {
   auto* path = std::getenv("LTAP_DATAFUSION_PLUGIN");
-  return path ? path : "plugins/datafusion/target/release/libltap_datafusion.dylib";
+  if (path) {
+    CHECK(std::filesystem::is_regular_file(path));
+    return path;
+  }
+  const char* release = "plugins/datafusion/target/release/libltap_datafusion.dylib";
+  if (std::filesystem::exists(release)) return release;
+  return "plugins/datafusion/target/release-lite/libltap_datafusion.dylib";
+}
+
+static std::vector<std::string> test_plugins(const std::string& build_dir) {
+  std::vector<std::string> paths{build_dir + "/libkairn_micro.dylib",
+                                 build_dir + "/libltap_duckdb.dylib"};
+  auto df = datafusion_plugin();
+  if (std::filesystem::exists(df)) paths.push_back(df);
+  return paths;
+}
+
+static std::string temporary_db_path() {
+  uint64_t nonce;
+  sqlite3_randomness(sizeof(nonce), &nonce);
+  return (std::filesystem::temp_directory_path() /
+          ("ltap-writes-" + std::to_string(nonce) + ".db")).string();
+}
+
+// An unavailable runtime API should exercise SQLite fallback. A missing WAL
+// update on a build with all four symbols is a regression.
+static bool has_preupdate_api() {
+  return dlsym(RTLD_DEFAULT, "sqlite3_preupdate_hook") &&
+         dlsym(RTLD_DEFAULT, "sqlite3_preupdate_count") &&
+         dlsym(RTLD_DEFAULT, "sqlite3_preupdate_new") &&
+         dlsym(RTLD_DEFAULT, "sqlite3_preupdate_blobwrite");
 }
 
 void test_memory_pool_and_bump_arena() {
@@ -491,14 +522,7 @@ void test_route_report_count_distinct_and_null_parity(const std::string& build_d
     CHECK(sync_conn.sync_existing_tables() == SQLITE_OK);
   }
 
-  std::vector<std::string> plugins = {
-      build_dir + "/libkairn_micro.dylib",
-      build_dir + "/libltap_duckdb.dylib",
-  };
-  std::string df_plugin = datafusion_plugin();
-  if (std::filesystem::exists(df_plugin)) plugins.push_back(df_plugin);
-
-  for (const auto& ppath : plugins) {
+  for (const auto& ppath : test_plugins(build_dir)) {
     LtapConnection conn(db_path, store, rcfg);
     CHECK(conn.open() == SQLITE_OK);
     std::string err;
@@ -733,9 +757,7 @@ void test_visible_rows(const std::string& build_dir) {
   store->ingest_initial_rows("orders", ids, rows);
   auto verify = [&](int expected, int count) {
     CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == size_t(count));
-    std::vector<std::string> plugins{build_dir + "/libkairn_micro.dylib", build_dir + "/libltap_duckdb.dylib"};
-    if (std::filesystem::exists(datafusion_plugin())) plugins.push_back(datafusion_plugin());
-    for (const auto& plugin : plugins) {
+    for (const auto& plugin : test_plugins(build_dir)) {
       LtapConnection conn(":memory:", store);
       CHECK(conn.open() == SQLITE_OK);
       std::string err;
@@ -903,6 +925,12 @@ void test_temp_shadowing(const std::string& build_dir) {
   CHECK(db.sync_existing_tables() == SQLITE_OK);
   check_local(*db.prepare(sql), 9);
   CHECK(db.exec("DROP VIEW temp.orders") == SQLITE_OK);
+  if (!has_preupdate_api()) {
+    // Without capture, every write invalidates the analytical copy.
+    CHECK(store->current_manifest()->tables.empty());
+    check_local(*db.prepare(sql), 800);
+    CHECK(db.sync_existing_tables() == SQLITE_OK);
+  }
   auto restored = db.prepare(sql);
   CHECK(restored->routed_to_olap() && restored->step() == SQLITE_ROW);
   CHECK(restored->column_int64(0) == 800);
@@ -934,15 +962,125 @@ void test_row_identity() {
   }
 }
 
+// These checks run real writes through the C++ shim at the default routing
+// threshold. SQLite reads the same database and supplies the expected values.
+static void check_numeric_stmt(LtapConnection& db, const char* sql, LtapStmt& actual,
+                               bool expect_olap) {
+  sqlite3_stmt* expected = nullptr;
+  CHECK(sqlite3_prepare_v2(db.raw_db(), sql, -1, &expected, nullptr) == SQLITE_OK);
+  CHECK(sqlite3_step(expected) == SQLITE_ROW);
+  CHECK(actual.step() == SQLITE_ROW);
+  CHECK(actual.routed_to_olap() == expect_olap);
+  CHECK(actual.column_count() == sqlite3_column_count(expected));
+  for (int c = 0; c < actual.column_count(); ++c) {
+    int type = sqlite3_column_type(expected, c);
+    CHECK(actual.column_type(c) == type);
+    if (type == SQLITE_INTEGER) {
+      CHECK(actual.column_int64(c) == sqlite3_column_int64(expected, c));
+    } else {
+      CHECK(type == SQLITE_FLOAT);
+      // The fixture uses exactly representable whole amounts.
+      CHECK(actual.column_double(c) == sqlite3_column_double(expected, c));
+    }
+  }
+  CHECK(actual.step() == SQLITE_DONE);
+  CHECK(sqlite3_step(expected) == SQLITE_DONE);
+  CHECK(sqlite3_finalize(expected) == SQLITE_OK);
+}
+
+static void check_numeric_query(LtapConnection& db, const char* sql, bool expect_olap) {
+  check_numeric_stmt(db, sql, *db.prepare(sql), expect_olap);
+}
+
+void test_default_sqlite_parity(const std::string& build_dir) {
+  const bool capture = has_preupdate_api();
+  for (const auto& plugin : test_plugins(build_dir)) {
+    std::cout << "[SQLite parity] " << plugin << std::endl;
+    auto store = std::make_shared<LtapStore>();
+    auto path = temporary_db_path();
+    LtapConnection db(path, store);
+    CHECK(db.open() == SQLITE_OK);
+    std::string err;
+    CHECK(db.load_plugin(plugin, "{}", err));
+    CHECK(db.exec(R"SQL(
+      CREATE TABLE orders(id INTEGER PRIMARY KEY, amount REAL);
+      INSERT INTO orders VALUES(1,100),(2,300);
+      WITH RECURSIVE r(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM r WHERE n<1002)
+        INSERT INTO orders SELECT n,0 FROM r;
+      CREATE TABLE measurements(x NUMERIC);
+    )SQL") == SQLITE_OK);
+    CHECK(db.sync_existing_tables() == SQLITE_OK);
+    const char* totals = "SELECT SUM(amount), COUNT(*) FROM orders";
+    auto prepared = db.prepare(totals);
+    check_numeric_stmt(db, totals, *prepared, true);
+    CHECK(prepared->reset() == SQLITE_OK);
+
+    CHECK(db.exec(R"SQL(
+      BEGIN;
+      INSERT OR REPLACE INTO orders VALUES(1,500);
+      SAVEPOINT keep;
+      DELETE FROM orders;
+      ROLLBACK TO keep;
+      RELEASE keep;
+      COMMIT;
+    )SQL") == SQLITE_OK);
+    auto committed = db.last_committed_lsn();
+    CHECK(store->wait_for_lsn(committed));
+    CHECK((committed != 0) == capture);
+    if (!capture) CHECK(store->current_manifest()->tables.empty());
+    check_numeric_stmt(db, totals, *prepared, capture);
+    prepared.reset();
+    CHECK(db.exec("BEGIN; UPDATE orders SET amount=10; ROLLBACK") == SQLITE_OK);
+    CHECK(db.last_committed_lsn() == committed);
+    check_numeric_query(db, totals, capture);
+
+    CHECK(db.exec(R"SQL(
+      WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<1002)
+        INSERT INTO measurements SELECT 9007199254740992+(n%2) FROM r;
+    )SQL") == SQLITE_OK);
+    CHECK(store->wait_for_lsn(db.last_committed_lsn()));
+    auto verify = [&](bool accelerated) {
+      check_numeric_query(db, totals, accelerated);
+      check_numeric_query(db, "SELECT COUNT(x) FROM measurements", accelerated);
+      // Micro's large-integer COUNT(DISTINCT) is tracked in issue #8.
+      if (plugin != build_dir + "/libkairn_micro.dylib") {
+        check_numeric_query(db, "SELECT COUNT(DISTINCT x) FROM measurements", accelerated);
+      }
+    };
+    verify(capture);
+    store->compact_now();
+    verify(capture);
+    if (!capture && plugin == datafusion_plugin()) {
+      // Resync without WAL capture can reuse the old address and LSN.
+      // DataFusion can then reuse a stale table from its previous context.
+      std::cout << "[SQLite parity] No pre-update hook, testing resync with fresh DataFusion context\n";
+      CHECK(db.load_plugin(plugin, "{}", err));
+    }
+    CHECK(db.sync_existing_tables() == SQLITE_OK);
+    verify(true);
+
+    CHECK(db.exec("CREATE TEMP TABLE orders(amount INTEGER); INSERT INTO temp.orders VALUES(7)") == SQLITE_OK);
+    check_numeric_query(db, totals, false);
+    CHECK(db.sync_existing_tables() == SQLITE_OK);
+    check_numeric_query(db, totals, false);
+    // Temporary objects belong to one connection, even with a shared store.
+    {
+      LtapConnection peer(path, store);
+      CHECK(peer.open() == SQLITE_OK);
+      CHECK(peer.load_plugin(plugin, "{}", err));
+      check_numeric_query(peer, totals, true);
+    }
+    db.close();
+    std::filesystem::remove(path);
+  }
+}
+
 void test_sql_capture(const std::string& build_dir) {
   auto store = std::make_shared<LtapStore>();
   RouterConfig cfg;
   cfg.min_rows_for_olap = 1;
   cfg.strict_ryow = true;
-  uint64_t nonce;
-  sqlite3_randomness(sizeof(nonce), &nonce);
-  auto path = (std::filesystem::temp_directory_path() /
-               ("ltap-writes-" + std::to_string(nonce) + ".db")).string();
+  auto path = temporary_db_path();
   LtapConnection db(path, store, cfg);
   CHECK(db.open() == SQLITE_OK);
   CHECK(db.exec("CREATE TABLE orders(rowid INTEGER, amount INTEGER UNIQUE);"
@@ -954,17 +1092,18 @@ void test_sql_capture(const std::string& build_dir) {
     auto q = db.prepare("SELECT SUM(amount), COUNT(*) FROM orders");
     CHECK(q->step() == SQLITE_ROW && q->column_int64(0) == total && q->column_int64(1) == n);
     CHECK(q->step() == SQLITE_DONE);
-    if (sqlite3_compileoption_used("ENABLE_PREUPDATE_HOOK")) CHECK(q->routed_to_olap());
+    if (has_preupdate_api()) CHECK(q->routed_to_olap());
   };
   verify(400, 2);
   CHECK(db.exec("UPDATE orders SET amount=500 WHERE _rowid_=1") == SQLITE_OK);
   verify(800, 2);
-  if (!db.last_committed_lsn()) {
+  if (!has_preupdate_api()) {
     CHECK(store->current_manifest()->tables.empty());
     db.close();
     std::filesystem::remove(path);
     return;
   }
+  CHECK(db.last_committed_lsn() > 0);
   CHECK(db.exec(R"SQL(BEGIN; SAVEPOINT x; UPDATE orders SET amount=200 WHERE _rowid_=1;
                   SAVEPOINT " x"; UPDATE orders SET amount=400 WHERE _rowid_=1;
                   ROLLBACK TO X; COMMIT)SQL") == SQLITE_OK);
@@ -1017,18 +1156,7 @@ void test_sql_capture(const std::string& build_dir) {
   CHECK(store->wait_for_lsn(db.last_committed_lsn()));
   auto verify_numeric = [&] {
     const char* sql = "SELECT COUNT(DISTINCT x), COUNT(DISTINCT y), MAX(x), MIN(y) FROM measurements";
-    sqlite3_stmt* expected = nullptr;
-    CHECK(sqlite3_prepare_v2(db.raw_db(), sql, -1, &expected, nullptr) == SQLITE_OK);
-    CHECK(sqlite3_step(expected) == SQLITE_ROW);
-    auto q = db.prepare(sql);
-    CHECK(q->step() == SQLITE_ROW && q->routed_to_olap());
-    for (int c = 0; c < 4; ++c) {
-      CHECK(sqlite3_column_type(expected, c) == SQLITE_INTEGER);
-      CHECK(q->column_type(c) == sqlite3_column_type(expected, c));
-      CHECK(q->column_int64(c) == sqlite3_column_int64(expected, c));
-    }
-    CHECK(sqlite3_finalize(expected) == SQLITE_OK);
-    CHECK(q->step() == SQLITE_DONE);
+    check_numeric_query(db, sql, true);
     const auto snapshot = store->current_manifest()->tables.at("measurements");
     for (const auto& seg : snapshot->segments) {
       CHECK(seg->columns[0]->physical_type == ValueType::kInt64);
@@ -1203,6 +1331,7 @@ void test_snapshot_reclamation(const std::string& build_dir) {
 
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
+  test_default_sqlite_parity(build_dir);
   test_micro_sliced_groups(build_dir);
   test_visible_rows(build_dir);
   test_pinned_readers();
@@ -1211,6 +1340,10 @@ int main(int argc, char** argv) {
   test_sql_capture(build_dir);
   test_segment_deletes();
   test_snapshot_reclamation(build_dir);
+  if (argc == 3 && std::string(argv[2]) == "--regressions") {
+    std::cout << "REGRESSION TESTS PASSED (" << g_pass << " assertions)" << std::endl;
+    return 0;
+  }
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();

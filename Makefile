@@ -1,4 +1,6 @@
-.PHONY: all build test test-sf1 fuzz coverage datafusion datafusion-lite bench paper clean
+.PHONY: all build test test-regressions test-sf1 fuzz coverage datafusion datafusion-lite bench paper clean
+
+FUZZ_PYTHON ?= $(firstword $(wildcard bench/engine-bakeoff/.venv/bin/python) python3)
 
 all: build
 
@@ -10,8 +12,13 @@ test: build
 	./build/test_sqlite_ltap ./build
 	./build/bench_kairn_pareto ./build /tmp/kairn_micro_test.json
 
+test-regressions:
+	cmake -B build -G Ninja
+	cmake --build build --target test_sqlite_ltap kairn_micro ltap_duckdb
+	./build/test_sqlite_ltap ./build --regressions
+
 fuzz:
-	bench/engine-bakeoff/.venv/bin/python tests/fuzz/sqlite_fuzzer.py
+	"$(FUZZ_PYTHON)" tests/fuzz/sqlite_fuzzer.py
 
 test-sf1:
 	bench/engine-bakeoff/.venv/bin/python tests/test_tpch_sf1.py
