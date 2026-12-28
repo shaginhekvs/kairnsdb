@@ -103,6 +103,7 @@ struct TableSchema {
   bool is_strict = false;
   bool has_custom_collation = false;
   std::vector<ColumnSchema> columns;
+  bool has_generated_columns = false;
 };
 
 // 16 KB page-aligned columnar batch backed by Plane 1 MemoryPool.
@@ -197,6 +198,8 @@ struct TableSnapshot {
   std::vector<int64_t> global_max_i64;
   size_t total_live_rows = 0;
 
+  bool arrow_layout_compatible() const;
+
   // Checks 3-tier SQLite dynamic typing soundness for column `col_idx`.
   // Returns resolved static Arrow ValueType, or kNull if mixed/unsafe (must fail-closed to SQLite).
   ValueType resolve_static_type(size_t col_idx, bool* safe_for_olap) const;
@@ -243,6 +246,10 @@ class LtapStore {
   int export_table_arrow_stream(const std::string& table_name,
                                 uint64_t snapshot_lsn,
                                 ArrowArrayStream* out_stream) const;
+
+  // ctx must be a Manifest pinned by the caller for the lifetime of the token.
+  static int c_open_snapshot_stream(void* ctx, const char* table_name,
+                                    uint64_t snapshot_lsn, ArrowArrayStream* out_stream);
 
   // Static C callback suitable for SnapshotToken::open_table_stream
   static int c_open_table_stream(void* ctx, const char* table_name,

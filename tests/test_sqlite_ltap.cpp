@@ -647,8 +647,400 @@ void test_all_sqlite_features_and_eqp_index_guard(const std::string& build_dir) 
   std::filesystem::remove(db_path + "-shm");
 }
 
+static uint64_t apply(LtapStore& store, std::vector<RowDelta> deltas) {
+  CommittedBatch batch{};
+  batch.deltas = std::move(deltas);
+  auto lsn = store.enqueue_committed_batch(std::move(batch));
+  CHECK(store.wait_for_lsn(lsn, 5000));
+  return lsn;
+}
+
+void test_micro_sliced_groups(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  TableSchema t;
+  t.name = "items";
+  t.columns = {{"label", ValueType::kText}, {"qty", ValueType::kInt64}};
+  store->register_table(t);
+  std::vector<int64_t> ids;
+  std::vector<std::vector<RowValue>> rows;
+  for (int i = 0; i < 2048; ++i) {
+    ids.push_back(i);
+    rows.push_back({RowValue::make_text(std::to_string(i)), RowValue::make_int(i)});
+  }
+  store->ingest_initial_rows("items", ids, rows);
+  apply(*store, {{"items", 10, 0, DeltaOp::kDelete, {}},
+                 {"items", 1024, 0, DeltaOp::kDelete, {}}});
+
+  LtapConnection db(":memory:", store);
+  CHECK(db.open() == SQLITE_OK);
+  std::string err;
+  CHECK(db.load_plugin(build_dir + "/libkairn_micro.dylib", "{}", err));
+  auto count = db.prepare("SELECT COUNT(DISTINCT label), COUNT(DISTINCT qty) FROM items");
+  CHECK(count->routed_to_olap() && count->step() == SQLITE_ROW);
+  CHECK(count->column_int64(0) == 2046 && count->column_int64(1) == 2046);
+  CHECK(count->step() == SQLITE_DONE);
+  auto groups = db.prepare("SELECT label, SUM(qty) FROM items GROUP BY label ORDER BY label ASC");
+  CHECK(groups->routed_to_olap());
+  int n = 0, rc;
+  while ((rc = groups->step()) == SQLITE_ROW) {
+    auto id = std::stoi(reinterpret_cast<const char*>(groups->column_text(0)));
+    CHECK(id != 10 && id != 1024 && groups->column_int64(1) == id);
+    ++n;
+  }
+  CHECK(rc == SQLITE_DONE && n == 2046);
+
+  // Unsupported expressions must fail at compile time, before opening a scan.
+  auto* plugin = db.plugin();
+  for (auto sql : {"DELETE FROM items", "SELECT DISTINCT label FROM items", "SELECT COUNT(*)",
+                   "SELECT COUNT(*) FROM items GROUP BY label, qty, rowid",
+                   "SELECT COUNT(*) FROM items ORDER BY lower(label)",
+                   "SELECT COUNT(*) FROM items WHERE qty LIKE '1%'",
+                   "SELECT COUNT(*) FROM items WHERE qty > label",
+                   "SELECT COUNT(DISTINCT qty + 1) FROM items",
+                   "SELECT COUNT(qty + 1) FROM items", "SELECT label FROM items",
+                   "SELECT label FROM items GROUP BY label"}) {
+    void* plan = nullptr;
+    char* msg = nullptr;
+    CHECK(plugin->vtable.compile_sql(plugin->engine, sql, &plan, &msg) != 0);
+    CHECK(!plan && msg);
+    plugin->vtable.free_error(plugin->engine, msg);
+  }
+}
+
+void test_visible_rows(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  TableSchema ts;
+  ts.name = "orders";
+  ts.columns = {{"country", ValueType::kText}, {"amount", ValueType::kInt64}};
+  store->register_table(ts);
+  auto india = [](int x) {
+    return std::vector<RowValue>{RowValue::make_text("India"), RowValue::make_int(x)};
+  };
+  std::vector<int64_t> ids{101, 102, 103};
+  std::vector<std::vector<RowValue>> rows{
+      india(100), {RowValue::make_text("Spain"), RowValue::make_int(200)}, india(300)};
+  for (int i = 0; i < 1000; ++i) {
+    ids.push_back(104 + i);
+    rows.push_back({RowValue::make_text("Spain"), RowValue::make_int(0)});
+  }
+  store->ingest_initial_rows("orders", ids, rows);
+  auto verify = [&](int expected, int count) {
+    CHECK(store->current_manifest()->tables.at("orders")->total_live_rows == size_t(count));
+    for (auto plugin : {"/libkairn_micro.dylib", "/libltap_duckdb.dylib"}) {
+      LtapConnection conn(":memory:", store);
+      CHECK(conn.open() == SQLITE_OK);
+      std::string err;
+      CHECK(conn.load_plugin(build_dir + plugin, "{}", err));
+      auto q = conn.prepare("SELECT country, SUM(amount), COUNT(*) FROM orders GROUP BY country");
+      CHECK(q->routed_to_olap());
+      int groups = 0, n = 0, rc;
+      while ((rc = q->step()) == SQLITE_ROW) {
+        std::string key(reinterpret_cast<const char*>(q->column_text(0)));
+        CHECK(key == "India" || key == "Spain");
+        CHECK(q->column_int64(1) == (key == "India" ? expected : 200));
+        n += q->column_int64(2);
+        ++groups;
+      }
+      CHECK(rc == SQLITE_DONE && groups == 2 && n == count);
+    }
+  };
+  verify(400, 1003);
+  apply(*store, {{"orders", 101, 101, DeltaOp::kUpdate, india(500)}});
+  verify(800, 1003);
+  store->compact_now("orders");
+  verify(800, 1003);
+  apply(*store, {{"orders", 101, 101, DeltaOp::kUpdate, india(600)}});
+  apply(*store, {{"orders", 101, 101, DeltaOp::kUpdate, india(700)}});
+  verify(1000, 1003);
+  apply(*store, {{"orders", 101, 0, DeltaOp::kDelete, {}}});
+  verify(300, 1002);
+  apply(*store, {{"orders", 0, 101, DeltaOp::kInsert, india(100)}});
+  verify(400, 1003);
+
+  // A gap in a nullable column must preserve the bitmap's original bit offsets.
+  ts.name = "nullable";
+  ts.columns = {{"n", ValueType::kInt64}};
+  store->register_table(ts);
+  store->ingest_initial_rows("nullable", {1,2,3,4,5},
+      {{RowValue::make_null()}, {RowValue::make_int(2)}, {RowValue::make_int(3)},
+       {RowValue::make_null()}, {RowValue::make_int(5)}}, store->applied_lsn());
+  auto lsn = apply(*store, {{"nullable",2,0,DeltaOp::kDelete,{}},
+                            {"nullable",3,0,DeltaOp::kDelete,{}}});
+  ArrowArrayStream stream{};
+  CHECK(store->export_table_arrow_stream("nullable", lsn, &stream) == 0);
+  ArrowArray b{};
+  for (int offset : {0,3}) {
+    CHECK(stream.get_next(&stream, &b) == 0 && b.release);
+    CHECK(b.offset == 0 && b.length == (offset ? 2 : 1));
+    CHECK(b.children[0]->offset == offset && b.children[0]->length == b.length);
+    CHECK(b.children[0]->null_count == 1);
+    b.release(&b);
+  }
+  CHECK(stream.get_next(&stream, &b) == 0 && !b.release);
+  stream.release(&stream);
+}
+
+void test_pinned_readers() {
+  LtapStore store;
+  TableSchema t;
+  t.name = "t";
+  t.columns = {{"x", ValueType::kInt64}};
+  store.register_table(t);
+  store.ingest_initial_rows("t", {1,2}, {{RowValue::make_int(100)}, {RowValue::make_int(300)}});
+  auto old = store.current_manifest();
+  apply(store, {{"t",1,1,DeltaOp::kUpdate,{RowValue::make_int(500)}}});
+  auto newer = store.current_manifest();
+  store.compact_now("t");
+
+  // Open after publication and compaction. Both views remain independently readable.
+  auto sum = [](std::shared_ptr<const Manifest> m) {
+    ArrowArrayStream input{};
+    if (LtapStore::c_open_snapshot_stream(const_cast<Manifest*>(m.get()), "t",
+                                          m->snapshot_lsn, &input)) return int64_t(-1);
+    int64_t result = 0;
+    ArrowArray b{};
+    while (true) {
+      if (input.get_next(&input, &b)) { result = -1; break; }
+      if (!b.release) break;
+      auto* col = b.children[0];
+      auto* values = static_cast<const int64_t*>(col->buffers[1]);
+      for (int64_t i = 0; i < b.length; ++i) result += values[col->offset + i];
+      b.release(&b);
+    }
+    input.release(&input);
+    return result;
+  };
+  int64_t a, b, c;
+  std::thread first([&] { a = sum(old); });
+  std::thread second([&] { b = sum(newer); });
+  std::thread third([&] { c = sum(newer); });
+  apply(store, {{"t",1,0,DeltaOp::kDelete,{}}});
+  first.join(); second.join(); third.join();
+  CHECK(a == 400 && b == 800 && c == 800);
+  ArrowArrayStream in{};
+  CHECK(store.export_table_arrow_stream("t", old->snapshot_lsn, &in) != 0);
+  CHECK(store.export_table_arrow_stream("t", store.applied_lsn(), &in) == 0);
+  ArrowArray batch{};
+  CHECK(in.get_next(&in, &batch) == 0 && batch.release);
+  int rc = 0;
+  std::thread intruder([&] {
+    ArrowArray extra{};
+    rc = in.get_next(&in, &extra);
+  });
+  intruder.join();
+  CHECK(rc == EPERM);
+  in.release(&in);
+  CHECK(batch.length == 1);
+  batch.release(&batch);
+}
+
+void test_temp_shadowing(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 1;
+  LtapConnection db(":memory:", store, cfg);
+  CHECK(db.open() == SQLITE_OK);
+  std::string err;
+  CHECK(db.load_plugin(build_dir + "/libkairn_micro.dylib", "{}", err));
+  CHECK(db.exec("CREATE TABLE orders(amount INTEGER); INSERT INTO orders VALUES (800);"
+                "CREATE TABLE other(x INTEGER); INSERT INTO other VALUES (42)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  const char* sql = "SELECT SUM(amount) FROM orders";
+  auto prepared = db.prepare(sql);
+  CHECK(prepared->routed_to_olap());
+  CHECK(db.exec("CREATE TEMP TABLE OrDeRs(amount INTEGER); INSERT INTO temp.orders VALUES (7)") == SQLITE_OK);
+  auto check_local = [](LtapStmt& stmt, int expected) {
+    CHECK(stmt.step() == SQLITE_ROW);
+    CHECK(stmt.column_type(0) == SQLITE_INTEGER && stmt.column_int64(0) == expected);
+    CHECK(!stmt.routed_to_olap());
+    CHECK(stmt.step() == SQLITE_DONE);
+  };
+  check_local(*db.prepare(sql), 7);
+  // Reloading main must not change which table an unqualified name denotes.
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  check_local(*db.prepare(sql), 7);
+  check_local(*prepared, 7);
+  CHECK(prepared->fallback_reason() == FallbackReason::kTempSchema);
+  auto unrelated = db.prepare("SELECT SUM(x) FROM other");
+  CHECK(unrelated->routed_to_olap() && unrelated->step() == SQLITE_ROW);
+  CHECK(unrelated->column_int64(0) == 42);
+  CHECK(unrelated->step() == SQLITE_DONE);
+  CHECK(db.exec("DROP TABLE temp.orders; CREATE TEMP VIEW orders AS SELECT 9 AS amount") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  check_local(*db.prepare(sql), 9);
+  CHECK(db.exec("DROP VIEW temp.orders") == SQLITE_OK);
+  auto restored = db.prepare(sql);
+  CHECK(restored->routed_to_olap() && restored->step() == SQLITE_ROW);
+  CHECK(restored->column_int64(0) == 800);
+}
+
+void test_row_identity() {
+  auto store = std::make_shared<LtapStore>();
+  LtapConnection db(":memory:", store);
+  CHECK(db.open() == SQLITE_OK);
+  CHECK(db.exec(R"SQL(
+    CREATE TABLE shadow(RowID INTEGER, "_rowid_" INTEGER, x TEXT);
+    INSERT INTO shadow VALUES (42,42,'a'),(42,42,'b');
+    CREATE TABLE unsafe(rowid INTEGER, oid INTEGER, _rowid_ INTEGER);
+    INSERT INTO unsafe VALUES(7,7,7);
+    CREATE TABLE keyed(id INTEGER PRIMARY KEY, x TEXT);
+    INSERT INTO keyed VALUES(101,'a'),(103,'b');
+    CREATE TABLE wr(rowid TEXT PRIMARY KEY) WITHOUT  ROWID;
+    INSERT INTO wr VALUES('x');
+  )SQL") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  auto m = store->current_manifest();
+  CHECK(m->tables.at("shadow")->segments.at(0)->rowids == std::vector<int64_t>({1,2}));
+  CHECK(m->tables.at("keyed")->segments.at(0)->rowids == std::vector<int64_t>({101,103}));
+  for (auto name : {"unsafe", "wr"}) {
+    CHECK(m->tables.at(name)->segments.empty());
+    auto r = db.router().route(std::string("SELECT COUNT(*) FROM ") + name, *m,
+                               false, false, LTAP_CAP_SUBSTRAIT_V1);
+    CHECK(r.reason == FallbackReason::kWithoutRowidTable);
+  }
+}
+
+void test_sql_capture(const std::string& build_dir) {
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 1;
+  cfg.strict_ryow = true;
+  uint64_t nonce;
+  sqlite3_randomness(sizeof(nonce), &nonce);
+  auto path = (std::filesystem::temp_directory_path() /
+               ("ltap-writes-" + std::to_string(nonce) + ".db")).string();
+  LtapConnection db(path, store, cfg);
+  CHECK(db.open() == SQLITE_OK);
+  CHECK(db.exec("CREATE TABLE orders(rowid INTEGER, amount INTEGER UNIQUE);"
+                "INSERT INTO orders VALUES (42,100),(42,300)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  std::string err;
+  CHECK(db.load_plugin(build_dir + "/libkairn_micro.dylib", "{}", err));
+  auto verify = [&](int total, int n) {
+    auto q = db.prepare("SELECT SUM(amount), COUNT(*) FROM orders");
+    CHECK(q->step() == SQLITE_ROW && q->column_int64(0) == total && q->column_int64(1) == n);
+    CHECK(q->step() == SQLITE_DONE);
+    if (sqlite3_compileoption_used("ENABLE_PREUPDATE_HOOK")) CHECK(q->routed_to_olap());
+  };
+  verify(400, 2);
+  CHECK(db.exec("UPDATE orders SET amount=500 WHERE _rowid_=1") == SQLITE_OK);
+  verify(800, 2);
+  if (!db.last_committed_lsn()) {
+    CHECK(store->current_manifest()->tables.empty());
+    db.close();
+    std::filesystem::remove(path);
+    return;
+  }
+  CHECK(db.exec(R"SQL(BEGIN; SAVEPOINT x; UPDATE orders SET amount=200 WHERE _rowid_=1;
+                  SAVEPOINT " x"; UPDATE orders SET amount=400 WHERE _rowid_=1;
+                  ROLLBACK TO X; COMMIT)SQL") == SQLITE_OK);
+  verify(800, 2);
+  auto lsn = db.last_committed_lsn();
+  CHECK(db.exec("BEGIN; UPDATE orders SET amount=600 WHERE _rowid_=1;"
+                "SAVEPOINT \"one two\"; DELETE FROM orders; ROLLBACK TO \"one two\";"
+                "RELEASE \"one two\"; UPDATE orders SET amount=700 WHERE _rowid_=1;") == SQLITE_OK);
+  CHECK(db.last_committed_lsn() == lsn);
+  CHECK(db.exec("INSERT INTO orders VALUES (42,50),(42,300)") == SQLITE_CONSTRAINT);
+  CHECK(db.exec("COMMIT") == SQLITE_OK);
+  verify(1000, 2);
+  CHECK(db.exec("BEGIN; DELETE FROM orders; ROLLBACK") == SQLITE_OK);
+  verify(1000, 2);
+  auto stmt = db.prepare("UPDATE orders SET amount=?, _rowid_=7 WHERE _rowid_=1");
+  CHECK(stmt->bind_int64(1, 200) == SQLITE_OK);
+  CHECK(stmt->step() == SQLITE_DONE);
+  stmt.reset();
+  verify(500, 2);
+  CHECK(db.exec("BEGIN; DELETE FROM orders WHERE _rowid_=7;"
+                "INSERT INTO orders(_rowid_,amount) VALUES(7,400);"
+                "INSERT INTO orders(_rowid_,amount) VALUES(9,900);"
+                "DELETE FROM orders WHERE _rowid_=9; COMMIT") == SQLITE_OK);
+  verify(700, 2);
+  CHECK(db.exec("DELETE FROM orders WHERE _rowid_=7") == SQLITE_OK);
+  verify(300, 1);
+  store->compact_now("orders");
+  verify(300, 1);
+  CHECK(db.exec("INSERT INTO orders VALUES(42,1.5)") == SQLITE_OK);
+  {
+    auto q = db.prepare("SELECT sum(amount) FROM orders");
+    CHECK(q->step() == SQLITE_ROW && q->column_double(0) == 301.5);
+    CHECK(!q->routed_to_olap());
+  }
+  CHECK(db.exec("CREATE TABLE real_values(x REAL) STRICT; INSERT INTO real_values VALUES (2)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  CHECK(db.exec("INSERT INTO real_values VALUES(4)") == SQLITE_OK);
+  {
+    auto q = db.prepare("SELECT SUM(x) FROM real_values");
+    CHECK(q->step() == SQLITE_ROW && q->column_double(0) == 6.0);
+    CHECK(q->routed_to_olap());
+  }
+
+  // INTEGER values in NUMERIC and DECIMAL columns must remain exact through
+  // WAL replay. These two adjacent integers have the same double representation.
+  CHECK(db.exec("CREATE TABLE measurements(x NUMERIC, y DECIMAL(24,0), z REAL)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  CHECK(db.exec("INSERT INTO measurements VALUES (9007199254740992, -9007199254740992, 1),"
+                " (9007199254740993, -9007199254740993, 2)") == SQLITE_OK);
+  CHECK(store->wait_for_lsn(db.last_committed_lsn()));
+  auto verify_numeric = [&] {
+    const char* sql = "SELECT COUNT(DISTINCT x), COUNT(DISTINCT y), MAX(x), MIN(y) FROM measurements";
+    sqlite3_stmt* expected = nullptr;
+    CHECK(sqlite3_prepare_v2(db.raw_db(), sql, -1, &expected, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(expected) == SQLITE_ROW);
+    auto q = db.prepare(sql);
+    CHECK(q->step() == SQLITE_ROW && q->routed_to_olap());
+    for (int c = 0; c < 4; ++c) {
+      CHECK(sqlite3_column_type(expected, c) == SQLITE_INTEGER);
+      CHECK(q->column_type(c) == sqlite3_column_type(expected, c));
+      CHECK(q->column_int64(c) == sqlite3_column_int64(expected, c));
+    }
+    CHECK(sqlite3_finalize(expected) == SQLITE_OK);
+    CHECK(q->step() == SQLITE_DONE);
+    const auto snapshot = store->current_manifest()->tables.at("measurements");
+    for (const auto& seg : snapshot->segments) {
+      CHECK(seg->columns[0]->physical_type == ValueType::kInt64);
+      CHECK(seg->columns[1]->physical_type == ValueType::kInt64);
+      CHECK(seg->columns[2]->physical_type == ValueType::kDouble);
+    }
+  };
+  CHECK(db.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+  verify_numeric();
+  CHECK(db.exec("UPDATE measurements SET x=9007199254740995 WHERE rowid=2") == SQLITE_OK);
+  CHECK(store->wait_for_lsn(db.last_committed_lsn()));
+  verify_numeric();
+  store->compact_now("measurements");
+  verify_numeric();
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  verify_numeric();
+
+  // A mixed segment may use a double buffer even though its original integer
+  // range makes promotion unsafe. Compaction must retain the fallback.
+  CHECK(db.exec("CREATE TABLE mixed_values(x NUMERIC)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  CHECK(db.exec("INSERT INTO mixed_values VALUES(9007199254740992),(9007199254740993),(1.5);"
+                "INSERT INTO mixed_values VALUES(4.5)") == SQLITE_OK);
+  CHECK(store->wait_for_lsn(db.last_committed_lsn()));
+  auto verify_mixed = [&] {
+    auto q = db.prepare("SELECT COUNT(DISTINCT x) FROM mixed_values");
+    CHECK(q->step() == SQLITE_ROW && q->column_type(0) == SQLITE_INTEGER);
+    CHECK(q->column_int64(0) == 4);
+    CHECK(!q->routed_to_olap() && q->fallback_reason() == FallbackReason::kMixedColumnTypeUnsafe);
+    CHECK(q->step() == SQLITE_DONE);
+  };
+  verify_mixed();
+  store->compact_now("mixed_values");
+  verify_mixed();
+  db.close();
+  std::filesystem::remove(path);
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
+  test_micro_sliced_groups(build_dir);
+  test_visible_rows(build_dir);
+  test_pinned_readers();
+  test_temp_shadowing(build_dir);
+  test_row_identity();
+  test_sql_capture(build_dir);
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();

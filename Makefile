@@ -29,7 +29,7 @@ coverage:
 	xcrun llvm-profdata merge -sparse build-cov/ltap.profraw -o build-cov/ltap.profdata
 	xcrun llvm-cov report ./build-cov/test_sqlite_ltap -instr-profile=build-cov/ltap.profdata include/ src/
 	LLVM_PROFILE_FILE=build-cov/micro.profraw ./build-cov/bench_kairn_pareto ./build-cov /tmp/micro_cov.json
-	xcrun llvm-profdata merge -sparse build-cov/micro.profraw -o build-cov/micro.profdata
+	xcrun llvm-profdata merge -sparse build-cov/ltap.profraw build-cov/micro.profraw -o build-cov/micro.profdata
 	xcrun llvm-cov report ./build-cov/libkairn_micro.dylib -instr-profile=build-cov/micro.profdata plugins/micro_simd/
 
 bench: build
