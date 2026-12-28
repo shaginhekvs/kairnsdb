@@ -46,3 +46,7 @@ each independent scan. The first thread calling `get_next` owns that cursor.
 A different consumer receives an error, which must abort the query. Stop all
 callbacks before releasing the stream. Release each returned Arrow batch
 separately. Direct store opens require the current LSN and reject stale requests.
+
+Initial synchronization uses SQLite 3.37+ table metadata and an unshadowed
+`rowid`, `_rowid_` or `oid` alias. Tables hiding all three aliases and
+`WITHOUT ROWID` tables remain on SQLite, even when they declare a primary key.

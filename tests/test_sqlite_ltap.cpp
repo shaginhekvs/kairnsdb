@@ -834,11 +834,38 @@ void test_pinned_readers() {
   batch.release(&batch);
 }
 
+void test_row_identity() {
+  auto store = std::make_shared<LtapStore>();
+  LtapConnection db(":memory:", store);
+  CHECK(db.open() == SQLITE_OK);
+  CHECK(db.exec(R"SQL(
+    CREATE TABLE shadow(RowID INTEGER, "_rowid_" INTEGER, x TEXT);
+    INSERT INTO shadow VALUES (42,42,'a'),(42,42,'b');
+    CREATE TABLE unsafe(rowid INTEGER, oid INTEGER, _rowid_ INTEGER);
+    INSERT INTO unsafe VALUES(7,7,7);
+    CREATE TABLE keyed(id INTEGER PRIMARY KEY, x TEXT);
+    INSERT INTO keyed VALUES(101,'a'),(103,'b');
+    CREATE TABLE wr(rowid TEXT PRIMARY KEY) WITHOUT  ROWID;
+    INSERT INTO wr VALUES('x');
+  )SQL") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  auto m = store->current_manifest();
+  CHECK(m->tables.at("shadow")->segments.at(0)->rowids == std::vector<int64_t>({1,2}));
+  CHECK(m->tables.at("keyed")->segments.at(0)->rowids == std::vector<int64_t>({101,103}));
+  for (auto name : {"unsafe", "wr"}) {
+    CHECK(m->tables.at(name)->segments.empty());
+    auto r = db.router().route(std::string("SELECT COUNT(*) FROM ") + name, *m,
+                               false, false, LTAP_CAP_SUBSTRAIT_V1);
+    CHECK(r.reason == FallbackReason::kWithoutRowidTable);
+  }
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_micro_sliced_groups(build_dir);
   test_visible_rows(build_dir);
   test_pinned_readers();
+  test_row_identity();
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();

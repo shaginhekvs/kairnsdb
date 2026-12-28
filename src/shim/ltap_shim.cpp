@@ -526,36 +526,49 @@ std::unique_ptr<LtapStmt> LtapConnection::prepare(const std::string& sql) {
 
 int LtapConnection::sync_existing_tables() {
   sqlite3_stmt* st = nullptr;
-  const char* q = "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';";
+  // Use SQLite's schema metadata, including for quoted names and nonstandard
+  // whitespace. Ignore shadow and virtual tables.
+  const char* q = "SELECT m.name, m.sql, t.wr, t.strict FROM main.sqlite_schema m "
+                  "JOIN pragma_table_list t ON t.name=m.name AND t.schema='main' "
+                  "WHERE t.type='table' AND m.type='table' AND m.name NOT GLOB 'sqlite_*'";
   if (sqlite3_prepare_v2(db_, q, -1, &st, nullptr) != SQLITE_OK) return SQLITE_ERROR;
-
-  struct TInfo { std::string name; std::string ddl; };
+  struct TInfo { std::string name, ddl; bool without_rowid, strict; };
   std::vector<TInfo> tables;
-  while (sqlite3_step(st) == SQLITE_ROW) {
+  int rc;
+  while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
     const char* n = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
     const char* d = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
-    if (n) tables.push_back(TInfo{n, d ? d : ""});
+    if (n) tables.push_back({n, d ? d : "", sqlite3_column_int(st, 2) != 0,
+                             sqlite3_column_int(st, 3) != 0});
   }
   sqlite3_finalize(st);
+  if (rc != SQLITE_DONE) return rc;
+
+  auto quote = [](const std::string& name) {
+    std::string result = "\"";
+    for (char c : name) {
+      if (c == '"') result += '"';
+      result += c;
+    }
+    return result + '"';
+  };
 
   for (const auto& ti : tables) {
     std::string ddl_u = upper_trim(ti.ddl);
-    // Skip virtual tables (e.g., FTS5, R-Tree) and their shadow tables cleanly
-    if (ddl_u.rfind("CREATE VIRTUAL TABLE", 0) == 0) continue;
     TableSchema schema;
     schema.name = ti.name;
     for (char& c : schema.name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    schema.without_rowid = (ddl_u.find("WITHOUT ROWID") != std::string::npos);
-    schema.is_strict = (ddl_u.find("STRICT") != std::string::npos);
+    schema.without_rowid = ti.without_rowid;
+    schema.is_strict = ti.strict;
     schema.has_custom_collation = (ddl_u.find("COLLATE NOCASE") != std::string::npos ||
                                    ddl_u.find("COLLATE RTRIM") != std::string::npos);
 
     // Use PRAGMA table_xinfo to include both normal (hidden=0) and VIRTUAL/STORED generated (hidden=2,3) columns
-    std::string pragma = "PRAGMA table_xinfo(\"" + ti.name + "\");";
+    std::string pragma = "PRAGMA main.table_xinfo(" + quote(ti.name) + ")";
     std::vector<std::string> raw_col_names;
     sqlite3_stmt* cst = nullptr;
     if (sqlite3_prepare_v2(db_, pragma.c_str(), -1, &cst, nullptr) == SQLITE_OK) {
-      while (sqlite3_step(cst) == SQLITE_ROW) {
+      while ((rc = sqlite3_step(cst)) == SQLITE_ROW) {
         int hidden = sqlite3_column_int(cst, 6);
         if (hidden == 1) continue;  // skip internal hidden virtual-table columns
         const char* raw_nm = reinterpret_cast<const char*>(sqlite3_column_text(cst, 1));
@@ -570,25 +583,34 @@ int LtapConnection::sync_existing_tables() {
         schema.columns.push_back(std::move(cs));
       }
       sqlite3_finalize(cst);
+      if (rc != SQLITE_DONE) return rc;
+    } else {
+      return SQLITE_ERROR;
     }
+    // An explicit column can hide any of SQLite's three rowid aliases.
+    std::string identity;
+    for (auto alias : {"rowid", "_rowid_", "oid"}) {
+      if (std::none_of(schema.columns.begin(), schema.columns.end(),
+                       [&](const ColumnSchema& c) { return c.name == alias; })) {
+        identity = alias;
+        break;
+      }
+    }
+    if (identity.empty()) schema.without_rowid = true;
     store_->register_table(schema);
     if (schema.without_rowid || schema.has_custom_collation || raw_col_names.empty()) continue;
 
     // Zero-ETL initial snapshot load into Plane 1 L1 BitPacked segments (explicit column list
     // guarantees exact alignment even when VIRTUAL or STORED generated columns are present)
-    std::string sel = "SELECT rowid";
-    for (const auto& rc : raw_col_names) {
-      sel += ", \"";
-      sel += rc;
-      sel += "\"";
-    }
-    sel += " FROM \"" + ti.name + "\";";
+    std::string sel = "SELECT " + identity;
+    for (const auto& column : raw_col_names) sel += ", " + quote(column);
+    sel += " FROM main." + quote(ti.name);
     sqlite3_stmt* rst = nullptr;
     if (sqlite3_prepare_v2(db_, sel.c_str(), -1, &rst, nullptr) == SQLITE_OK) {
       std::vector<int64_t> rowids;
       std::vector<std::vector<RowValue>> rows;
       int ncols = static_cast<int>(schema.columns.size());
-      while (sqlite3_step(rst) == SQLITE_ROW) {
+      while ((rc = sqlite3_step(rst)) == SQLITE_ROW) {
         rowids.push_back(sqlite3_column_int64(rst, 0));
         std::vector<RowValue> row(static_cast<size_t>(ncols));
         for (int c = 0; c < ncols; ++c) {
@@ -609,9 +631,12 @@ int LtapConnection::sync_existing_tables() {
         rows.push_back(std::move(row));
       }
       sqlite3_finalize(rst);
+      if (rc != SQLITE_DONE) return rc;
       if (!rows.empty()) {
         store_->ingest_initial_rows(schema.name, rowids, rows, 1);
       }
+    } else {
+      return SQLITE_ERROR;
     }
   }
   return SQLITE_OK;
