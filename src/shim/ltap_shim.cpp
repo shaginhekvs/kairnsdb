@@ -34,6 +34,34 @@ ValueType infer_declared_type(const char* decl) {
   return ValueType::kNull;
 }
 
+// The store contains main tables only. TEMP names belong to a connection
+// and can change between prepare and step without changing the manifest.
+void check_temp_schema(sqlite3* db, RouteResult& route) {
+  if (route.decision != RouteDecision::kRouteToOlap || !db ||
+      sqlite3_db_readonly(db, "temp") < 0) {
+    return;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT name FROM temp.sqlite_schema WHERE type IN ('table','view')";
+  int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+  if (rc == SQLITE_OK) {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      if (!name || std::any_of(route.referenced_tables.begin(), route.referenced_tables.end(),
+                               [name](const auto& t) {
+                                 return sqlite3_stricmp(name, t.c_str()) == 0;
+                               })) {
+        break;
+      }
+    }
+  }
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) {
+    route.decision = RouteDecision::kFallbackToSqlite;
+    route.reason = FallbackReason::kTempSchema;
+  }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -128,6 +156,7 @@ int LtapStmt::prepare() {
   bool ext_writer = conn_.is_external_writer_detected();
 
   route_ = conn_.router().route(sql_, *manifest, dirty, ext_writer, caps);
+  check_temp_schema(conn_.raw_db(), route_);
   // Guard 10 (Index-Aware Cost Guard): If SQLite's EXPLAIN QUERY PLAN uses a B-tree SEARCH
   // with zero SCAN nodes (point lookup, PK range, partial index seek, expression index seek,
   // or indexed MIN/MAX single-probe), stay on SQLite to guarantee 0 index regressions!
@@ -222,11 +251,31 @@ int LtapStmt::bind_null(int idx) {
 }
 
 int LtapStmt::execute_olap() {
-  // Saboteur #8: if bind storage classes drifted across sqlite3_reset, fail-closed to SQLite!
-  if (bind_types_changed_) {
+  // Strict RYOW mode waits until applier catches up to both this connection's commits
+  // and any commits enqueued on the shared LtapStore by peer connections.
+  uint64_t target = std::max(conn_.last_committed_lsn(), conn_.store().latest_enqueued_lsn());
+  if (conn_.router().config().strict_ryow && target > 0) {
+    conn_.store().wait_for_lsn(target, 5000);
+  }
+
+  EpochManager::ReadGuard ebr_guard(conn_.store().epoch_manager());
+  active_snapshot_pin_ = conn_.store().pin_current_snapshot();
+  const auto& manifest = active_snapshot_pin_.manifest();
+
+  // Re-validate routing at execute time: a commit, DDL, or TEMP table can occur between
+  // prepare() and step() (or across reset() reuse).
+  const bool caught_up = manifest->snapshot_lsn >= conn_.last_committed_lsn();
+  auto current = conn_.router().route(sql_, *manifest, conn_.is_in_dirty_transaction(),
+                                      conn_.is_external_writer_detected(),
+                                      conn_.plugin() ? conn_.plugin()->caps.capability_flags : 0);
+  check_temp_schema(conn_.raw_db(), current);
+  if (bind_types_changed_ || !caught_up || current.decision != RouteDecision::kRouteToOlap) {
+    active_snapshot_pin_.release();
     is_olap_ = false;
     route_.decision = RouteDecision::kFallbackToSqlite;
-    route_.reason = FallbackReason::kBindTypeDrift;
+    route_.reason = bind_types_changed_ ? FallbackReason::kBindTypeDrift
+                  : !caught_up          ? FallbackReason::kStaleSnapshot
+                                        : current.reason;
     int rc = sqlite3_prepare_v2(conn_.raw_db(), sql_.c_str(),
                                 static_cast<int>(sql_.size()), &sqlite_stmt_, nullptr);
     if (rc != SQLITE_OK) return rc;
@@ -242,15 +291,6 @@ int LtapStmt::execute_olap() {
   }
 
   for (const auto& [idx, v] : bindings_) prev_bind_types_[idx] = v.type;
-
-  // Strict RYOW mode waits until applier catches up to last_committed_lsn
-  if (conn_.router().config().strict_ryow) {
-    conn_.store().wait_for_lsn(conn_.last_committed_lsn(), 5000);
-  }
-
-  EpochManager::ReadGuard ebr_guard(conn_.store().epoch_manager());
-  active_snapshot_pin_ = conn_.store().pin_current_snapshot();
-  const auto& manifest = active_snapshot_pin_.manifest();
 
   SnapshotToken snap{};
   snap.snapshot_lsn = manifest->snapshot_lsn;
@@ -542,38 +582,62 @@ std::unique_ptr<LtapStmt> LtapConnection::prepare(const std::string& sql) {
 }
 
 int LtapConnection::sync_existing_tables() {
+  if (is_in_dirty_transaction() || !store_->wait_for_lsn(last_committed_lsn(), 5000)) {
+    return SQLITE_BUSY;
+  }
   sqlite3_stmt* st = nullptr;
-  const char* q = "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';";
+  // Use SQLite's schema metadata, including quoted names and nonstandard whitespace.
+  const char* q = "SELECT m.name, m.sql, t.wr, t.strict FROM main.sqlite_schema m "
+                  "JOIN pragma_table_list t ON t.name=m.name AND t.schema='main' "
+                  "WHERE t.type='table' AND m.type='table' AND m.name NOT GLOB 'sqlite_*'";
   if (sqlite3_prepare_v2(db_, q, -1, &st, nullptr) != SQLITE_OK) return SQLITE_ERROR;
 
-  struct TInfo { std::string name; std::string ddl; };
+  struct TInfo {
+    std::string name;
+    std::string ddl;
+    bool without_rowid;
+    bool strict;
+  };
   std::vector<TInfo> tables;
-  while (sqlite3_step(st) == SQLITE_ROW) {
+  int rc = SQLITE_OK;
+  while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
     const char* n = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
     const char* d = reinterpret_cast<const char*>(sqlite3_column_text(st, 1));
-    if (n) tables.push_back(TInfo{n, d ? d : ""});
+    if (n) {
+      tables.push_back(TInfo{n, d ? d : "", sqlite3_column_int(st, 2) != 0,
+                             sqlite3_column_int(st, 3) != 0});
+    }
   }
   sqlite3_finalize(st);
+  if (rc != SQLITE_DONE) return rc;
+
+  auto quote = [](const std::string& name) {
+    std::string result = "\"";
+    for (char c : name) {
+      if (c == '"') result += '"';
+      result += c;
+    }
+    return result + '"';
+  };
 
   for (const auto& ti : tables) {
     std::string ddl_u = upper_trim(ti.ddl);
-    // Skip virtual tables (e.g., FTS5, R-Tree) and their shadow tables cleanly
-    if (ddl_u.rfind("CREATE VIRTUAL TABLE", 0) == 0) continue;
     TableSchema schema;
     schema.name = ti.name;
     for (char& c : schema.name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    schema.without_rowid = (ddl_u.find("WITHOUT ROWID") != std::string::npos);
-    schema.is_strict = (ddl_u.find("STRICT") != std::string::npos);
+    schema.without_rowid = ti.without_rowid;
+    schema.is_strict = ti.strict;
     schema.has_custom_collation = (ddl_u.find("COLLATE NOCASE") != std::string::npos ||
                                    ddl_u.find("COLLATE RTRIM") != std::string::npos);
 
-    // Use PRAGMA table_xinfo to include both normal (hidden=0) and VIRTUAL/STORED generated (hidden=2,3) columns
-    std::string pragma = "PRAGMA table_xinfo(\"" + ti.name + "\");";
+    // Use PRAGMA main.table_xinfo to include normal (hidden=0) and VIRTUAL/STORED generated (hidden=2,3) columns
+    std::string pragma = "PRAGMA main.table_xinfo(" + quote(ti.name) + ");";
     std::vector<std::string> raw_col_names;
     sqlite3_stmt* cst = nullptr;
     if (sqlite3_prepare_v2(db_, pragma.c_str(), -1, &cst, nullptr) == SQLITE_OK) {
-      while (sqlite3_step(cst) == SQLITE_ROW) {
+      while ((rc = sqlite3_step(cst)) == SQLITE_ROW) {
         int hidden = sqlite3_column_int(cst, 6);
+        if (hidden == 2 || hidden == 3) schema.has_generated_columns = true;
         if (hidden == 1) continue;  // skip internal hidden virtual-table columns
         const char* raw_nm = reinterpret_cast<const char*>(sqlite3_column_text(cst, 1));
         if (!raw_nm) continue;
@@ -587,25 +651,35 @@ int LtapConnection::sync_existing_tables() {
         schema.columns.push_back(std::move(cs));
       }
       sqlite3_finalize(cst);
+      if (rc != SQLITE_DONE) return rc;
+    } else {
+      return SQLITE_ERROR;
     }
+
+    // An explicit column can shadow any of SQLite's three rowid aliases.
+    std::string identity;
+    for (auto alias : {"rowid", "_rowid_", "oid"}) {
+      if (std::none_of(schema.columns.begin(), schema.columns.end(),
+                       [&](const ColumnSchema& c) { return c.name == alias; })) {
+        identity = alias;
+        break;
+      }
+    }
+    if (identity.empty()) schema.without_rowid = true;
+
     store_->register_table(schema);
     if (schema.without_rowid || schema.has_custom_collation || raw_col_names.empty()) continue;
 
-    // Zero-ETL initial snapshot load into Plane 1 L1 BitPacked segments (explicit column list
-    // guarantees exact alignment even when VIRTUAL or STORED generated columns are present)
-    std::string sel = "SELECT rowid";
-    for (const auto& rc : raw_col_names) {
-      sel += ", \"";
-      sel += rc;
-      sel += "\"";
-    }
-    sel += " FROM \"" + ti.name + "\";";
+    // Zero-ETL initial snapshot load into Plane 1 L1 BitPacked segments
+    std::string sel = "SELECT " + identity;
+    for (const auto& col_name : raw_col_names) sel += ", " + quote(col_name);
+    sel += " FROM main." + quote(ti.name) + ";";
     sqlite3_stmt* rst = nullptr;
     if (sqlite3_prepare_v2(db_, sel.c_str(), -1, &rst, nullptr) == SQLITE_OK) {
       std::vector<int64_t> rowids;
       std::vector<std::vector<RowValue>> rows;
       int ncols = static_cast<int>(schema.columns.size());
-      while (sqlite3_step(rst) == SQLITE_ROW) {
+      while ((rc = sqlite3_step(rst)) == SQLITE_ROW) {
         rowids.push_back(sqlite3_column_int64(rst, 0));
         std::vector<RowValue> row(static_cast<size_t>(ncols));
         for (int c = 0; c < ncols; ++c) {
@@ -626,9 +700,12 @@ int LtapConnection::sync_existing_tables() {
         rows.push_back(std::move(row));
       }
       sqlite3_finalize(rst);
+      if (rc != SQLITE_DONE) return rc;
       if (!rows.empty()) {
         store_->ingest_initial_rows(schema.name, rowids, rows, 1);
       }
+    } else {
+      return SQLITE_ERROR;
     }
   }
   return SQLITE_OK;
@@ -664,6 +741,34 @@ bool LtapConnection::is_external_writer_detected() {
 bool LtapConnection::is_in_dirty_transaction() const {
   if (!db_) return false;
   return (sqlite3_get_autocommit(db_) == 0) || txn_buf_.has_uncommitted_writes;
+}
+
+// The store contains main tables only. TEMP names belong to a connection
+// and can change between prepare and step without changing the manifest.
+void check_temp_schema(sqlite3* db, RouteResult& route) {
+  if (route.decision != RouteDecision::kRouteToOlap || !db ||
+      sqlite3_db_readonly(db, "temp") < 0) {
+    return;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql = "SELECT name FROM temp.sqlite_schema WHERE type IN ('table','view')";
+  int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+  if (rc == SQLITE_OK) {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
+      if (!name || std::any_of(route.referenced_tables.begin(), route.referenced_tables.end(),
+                               [name](const auto& t) {
+                                 return sqlite3_stricmp(name, t.c_str()) == 0;
+                               })) {
+        break;
+      }
+    }
+  }
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) {
+    route.decision = RouteDecision::kFallbackToSqlite;
+    route.reason = FallbackReason::kTempSchema;
+  }
 }
 
 }  // namespace ltap

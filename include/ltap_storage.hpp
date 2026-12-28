@@ -103,6 +103,7 @@ struct TableSchema {
   bool without_rowid = false;
   bool is_strict = false;
   bool has_custom_collation = false;
+  bool has_generated_columns = false;
   std::vector<ColumnSchema> columns;
 };
 
@@ -316,6 +317,9 @@ class LtapStore {
   MemoryPool& memory_pool() { return *pool_; }
   EpochManager& epoch_manager() { return epoch_mgr_; }
   uint64_t applied_lsn() const { return applied_lsn_.load(std::memory_order_acquire); }
+  uint64_t latest_enqueued_lsn() const {
+    return latest_enqueued_lsn_.load(std::memory_order_acquire);
+  }
   uint64_t durable_lsn() const { return durable_lsn_.load(std::memory_order_acquire); }
   void mark_durable_lsn(uint64_t lsn) { durable_lsn_.store(lsn, std::memory_order_release); }
 
@@ -345,6 +349,7 @@ class LtapStore {
   std::thread applier_thread_;
 
   std::atomic<uint64_t> next_lsn_{1};
+  std::atomic<uint64_t> latest_enqueued_lsn_{0};
   std::atomic<uint64_t> applied_lsn_{0};
   std::atomic<uint64_t> durable_lsn_{0};
   std::atomic<uint64_t> next_segment_id_{1};

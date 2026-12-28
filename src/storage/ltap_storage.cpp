@@ -389,8 +389,11 @@ void LtapStore::ingest_initial_rows(const std::string& table_name,
 
   auto old_snap = it->second;
   auto new_snap = std::make_shared<TableSnapshot>(*old_snap);
+  uint64_t eff_lsn =
+      (lsn > next->snapshot_lsn) ? lsn : next_lsn_.fetch_add(1, std::memory_order_acq_rel);
+  if (eff_lsn <= next->snapshot_lsn) eff_lsn = next->snapshot_lsn + 1;
   if (!rows.empty()) {
-    auto seg = build_segment(new_snap->schema, rowids, rows, lsn, /*bitpack_l1=*/true);
+    auto seg = build_segment(new_snap->schema, rowids, rows, eff_lsn, /*bitpack_l1=*/true);
     new_snap->segments.push_back(std::make_shared<const SegmentEntry>(seg, nullptr));
     new_snap->total_live_rows += seg->num_rows;
     for (size_t c = 0; c < seg->columns.size(); ++c) {
@@ -402,9 +405,14 @@ void LtapStore::ingest_initial_rows(const std::string& table_name,
     }
   }
   next->tables[table_name] = new_snap;
-  if (lsn > next->snapshot_lsn) next->snapshot_lsn = lsn;
+  next->snapshot_lsn = eff_lsn;
   publish_manifest_locked(next);
   applied_lsn_.store(next->snapshot_lsn, std::memory_order_release);
+  uint64_t cur_enq = latest_enqueued_lsn_.load(std::memory_order_relaxed);
+  while (cur_enq < next->snapshot_lsn &&
+         !latest_enqueued_lsn_.compare_exchange_weak(cur_enq, next->snapshot_lsn,
+                                                     std::memory_order_acq_rel)) {
+  }
   uint64_t cur_next = next_lsn_.load(std::memory_order_relaxed);
   while (cur_next <= next->snapshot_lsn &&
          !next_lsn_.compare_exchange_weak(cur_next, next->snapshot_lsn + 1,
@@ -413,10 +421,17 @@ void LtapStore::ingest_initial_rows(const std::string& table_name,
 }
 
 uint64_t LtapStore::enqueue_committed_batch(CommittedBatch batch) {
-  uint64_t lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel);
-  batch.lsn = lsn;
+  uint64_t lsn = 0;
   {
     std::lock_guard<std::mutex> lk(queue_mu_);
+    // Assign LSN under queue_mu_ so applier order strictly matches LSN order.
+    lsn = next_lsn_.fetch_add(1, std::memory_order_acq_rel);
+    batch.lsn = lsn;
+    uint64_t cur_enq = latest_enqueued_lsn_.load(std::memory_order_relaxed);
+    while (cur_enq < lsn &&
+           !latest_enqueued_lsn_.compare_exchange_weak(cur_enq, lsn,
+                                                       std::memory_order_acq_rel)) {
+    }
     pending_queue_.push_back(std::move(batch));
   }
   queue_cv_.notify_one();
