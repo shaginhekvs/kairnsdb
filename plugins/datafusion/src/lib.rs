@@ -376,7 +376,15 @@ unsafe extern "C" fn df_execute(
             }
         };
         let raw_schema: SchemaRef = reader.schema();
-        let raw_batches: Vec<RecordBatch> = reader.filter_map(|b| b.ok()).collect();
+        let raw_batches = match reader.collect::<Result<Vec<RecordBatch>, _>>() {
+            Ok(batches) => batches,
+            Err(e) => {
+                if !err_msg.is_null() {
+                    *err_msg = make_c_err(&format!("input stream read failed: {e}"));
+                }
+                return -1;
+            }
+        };
         let (schema, batches) = upgrade_to_string_view(raw_schema, raw_batches);
         let partitions = partition_batches(batches, n_parts);
         let mem = match MemTable::try_new(schema, partitions) {

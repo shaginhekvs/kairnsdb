@@ -219,8 +219,11 @@ static void kairn_arrow_func(duckdb_function_info info, duckdb_data_chunk output
   while (true) {
     if (!idata->has_batch) {
       std::memset(&idata->cur_batch, 0, sizeof(idata->cur_batch));
-      if (idata->stream.get_next(&idata->stream, &idata->cur_batch) != 0 ||
-          !idata->cur_batch.release) {
+      if (idata->stream.get_next(&idata->stream, &idata->cur_batch) != 0) {
+        duckdb_function_set_error(info, "input stream read failed");
+        return;
+      }
+      if (!idata->cur_batch.release) {
         duckdb_data_chunk_set_size(output, 0);
         return;
       }
@@ -259,7 +262,8 @@ static void kairn_arrow_func(duckdb_function_info info, duckdb_data_chunk output
       }
       if (err) duckdb_destroy_error_data(&err);
       if (moved_batch.release) moved_batch.release(&moved_batch);
-      continue;
+      duckdb_function_set_error(info, "Arrow batch conversion failed");
+      return;
     }
 
     // Streaming vectorized slice path for large L1 Arrow batches (> vec_size):
@@ -401,7 +405,14 @@ bool load_table_from_arrow_appender(duckdb_connection con, const std::string& ta
 
   while (true) {
     ArrowArray batch{};
-    if (stream.get_next(&stream, &batch) != 0 || !batch.release) break;
+    if (stream.get_next(&stream, &batch) != 0) {
+      err = "input stream read failed";
+      duckdb_appender_destroy(&appender);
+      if (schema.release) schema.release(&schema);
+      if (stream.release) stream.release(&stream);
+      return false;
+    }
+    if (!batch.release) break;
     for (int64_t r = 0; r < batch.length; ++r) {
       for (int64_t c = 0; c < batch.n_children; ++c) {
         const ArrowArray* child = batch.children[c];

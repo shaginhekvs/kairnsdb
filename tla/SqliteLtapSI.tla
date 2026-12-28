@@ -135,7 +135,7 @@ Spec == Init /\ [][Next]_vars
 
 \* Invariant 1 (Snapshot Isolation): Every active OLAP reader sees a prefix of committed OLTP state
 SnapshotIsolationInv ==
-    \A r \in Readers : readerEpoch[r] > 0 => readerSnapLsn[r] <= walFrame
+    \A r \in Readers : readerEpoch[r] > 0 => readerSnapLsn[r] <= manifestLsn /\ manifestLsn <= walFrame
 
 \* Invariant 2 (No Use-After-Free / EBR Safety): Active reader's pinned epoch is ALWAYS live
 NoUseAfterFreeInv ==
