@@ -14,6 +14,8 @@ const char* fallback_reason_str(FallbackReason r) {
     case FallbackReason::kDirtyOpenTransaction: return "DIRTY_OPEN_TXN";
     case FallbackReason::kExternalWriterDetected: return "EXTERNAL_WRITER";
     case FallbackReason::kUnknownTable: return "UNKNOWN_TABLE";
+    case FallbackReason::kTempSchema: return "TEMP_SCHEMA";
+    case FallbackReason::kStaleSnapshot: return "STALE_SNAPSHOT";
     case FallbackReason::kWithoutRowidTable: return "WITHOUT_ROWID";
     case FallbackReason::kBelowRowThreshold: return "BELOW_ROW_THRESHOLD";
     case FallbackReason::kMixedColumnTypeUnsafe: return "MIXED_COLUMN_TYPE_UNSAFE";
@@ -165,13 +167,9 @@ RouteResult QueryRouter::route(const std::string& sql,
       return res;
     }
     // Guard 8 (3-Tier Dynamic Typing): Every column in referenced tables must pass static-type soundness
-    for (size_t c = 0; c < snap.schema.columns.size(); ++c) {
-      bool safe = false;
-      snap.resolve_static_type(c, &safe);
-      if (!safe) {
-        res.reason = FallbackReason::kMixedColumnTypeUnsafe;
-        return res;
-      }
+    if (!snap.arrow_layout_compatible()) {
+      res.reason = FallbackReason::kMixedColumnTypeUnsafe;
+      return res;
     }
     if (snap.total_live_rows > max_rows) max_rows = snap.total_live_rows;
   }

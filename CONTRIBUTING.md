@@ -23,3 +23,38 @@ Before opening a pull request:
 3. **Code Coverage**: `make coverage` must maintain ≥85% core line coverage and ≥90% line coverage on `kairn_micro_plugin.cpp` and router/storage modules.
 4. **Concurrency / Recovery Changes**: If modifying WAL checkpointing, Manifest publication, or EBR reclamation, update `tla/SqliteLtapSI.tla` and verify 0 errors with TLC.
 5. **Paper & Benchmarks**: Never fabricate or hand-edit benchmark numbers in `paper/main.tex`; regenerate from raw JSON logs via `paper/scripts/generate_figures.py` and reconcile `paper/claims.json`.
+
+### Reproducing native regressions
+
+Run `make test-regressions` for a focused check of WAL writes and rollback,
+row visibility, pinned readers, compaction, resync and temporary tables.
+These tests also run under `make test`. The focused command skips the Metal
+benchmark and the 200-query oracle but uses the same macOS build dependencies.
+
+The native tests load Micro and DuckDB. To include DataFusion, build it with
+`make datafusion-lite` or `make datafusion`, or set `LTAP_DATAFUSION_PLUGIN`
+to a built dylib. An explicit path must exist. The default-routing test checks
+the execution path, result values and SQLite storage classes against SQLite on
+the same database. DuckDB and DataFusion also check that `COUNT(DISTINCT x)`
+distinguishes 2⁵³ and 2⁵³ + 1. Micro still has [issue #8](https://github.com/shaginhekvs/kairnsdb/issues/8)
+for that aggregate.
+
+Without SQLite's pre-update API, the test expects SQLite fallback after a
+write. In this configuration it reloads DataFusion before resync because
+its previous context can reuse stale tables when the manifest address and
+LSN repeat. With capture enabled the test keeps the same plugin throughout.
+
+### Running the SQL fuzzer
+
+`make fuzz` exercises a Python model of routing. It uses
+`bench/engine-bakeoff/.venv/bin/python` if available, otherwise `python3`.
+To run it in a separate environment from the repository root, use
+
+```sh
+python3 -m venv build/fuzz-venv
+build/fuzz-venv/bin/python -m pip install datafusion==50.1.0 duckdb==1.4.5 pyarrow==21.0.0
+make fuzz FUZZ_PYTHON=build/fuzz-venv/bin/python
+```
+
+The report goes to `build/fuzz_coverage_results.json`. A result mismatch,
+incomplete SQLancer trial or failed savepoint check makes the command fail.

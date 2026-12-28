@@ -103,6 +103,7 @@ struct TableSchema {
   bool is_strict = false;
   bool has_custom_collation = false;
   std::vector<ColumnSchema> columns;
+  bool has_generated_columns = false;
 };
 
 // 16 KB page-aligned columnar batch backed by Plane 1 MemoryPool.
@@ -115,7 +116,7 @@ struct AlignedColumnBuffer {
   double min_f64 = 1e308;
   double max_f64 = -1e308;
 
-  MemoryPool* pool = nullptr;
+  std::shared_ptr<MemoryPool> pool;
   uint8_t* validity = nullptr;
   size_t validity_bytes = 0;
   void* data = nullptr;
@@ -155,34 +156,30 @@ struct ColumnarSegment {
   std::vector<std::shared_ptr<AlignedColumnBuffer>> columns;
 };
 
-// Compressed delete vector keyed by SQLite rowid with MVCC watermark LSN.
+// A segment ordinal belongs to a TableSnapshot. Published lists are immutable.
+// A new snapshot shares all untouched lists with its predecessor.
 class DeleteVector {
  public:
-  void mark_deleted(int64_t rowid, uint64_t lsn = UINT64_MAX) {
-    auto it = deleted_lsn_.find(rowid);
-    if (it == deleted_lsn_.end()) {
-      deleted_lsn_[rowid] = lsn;
-      ++count_;
-    } else if (lsn > it->second) {
-      it->second = lsn;
-    }
+  using Positions = std::vector<size_t, PoolAllocator<size_t>>;
+  using Entry = std::pair<const size_t, std::shared_ptr<const Positions>>;
+  explicit DeleteVector(const std::shared_ptr<MemoryPool>& pool)
+      : lists_(PoolAllocator<Entry>(pool)) {}
+
+  const Positions& positions(size_t segment) const {
+    static const Positions empty;
+    auto it = lists_.find(segment);
+    return it == lists_.end() ? empty : *it->second;
   }
 
-  bool is_deleted_at(int64_t rowid, uint64_t seg_lsn) const {
-    auto it = deleted_lsn_.find(rowid);
-    if (it == deleted_lsn_.end()) return false;
-    return it->second >= seg_lsn;
-  }
-
-  bool is_deleted(int64_t rowid) const {
-    return deleted_lsn_.find(rowid) != deleted_lsn_.end();
-  }
-
+  // Number of hidden physical rows, including older versions of reused keys.
   size_t count() const { return count_; }
   bool empty() const { return count_ == 0; }
 
  private:
-  std::unordered_map<int64_t, uint64_t> deleted_lsn_;
+  friend class LtapStore;
+  void add_positions(size_t segment, std::vector<size_t>& added);
+  std::unordered_map<size_t, std::shared_ptr<const Positions>, std::hash<size_t>,
+                     std::equal_to<size_t>, PoolAllocator<Entry>> lists_;
   size_t count_ = 0;
 };
 
@@ -196,6 +193,8 @@ struct TableSnapshot {
   std::vector<int64_t> global_min_i64;
   std::vector<int64_t> global_max_i64;
   size_t total_live_rows = 0;
+
+  bool arrow_layout_compatible() const;
 
   // Checks 3-tier SQLite dynamic typing soundness for column `col_idx`.
   // Returns resolved static Arrow ValueType, or kNull if mixed/unsafe (must fail-closed to SQLite).
@@ -211,7 +210,7 @@ struct Manifest {
   std::unordered_map<std::string, std::shared_ptr<const TableSnapshot>> tables;
 };
 
-// Plane 1 LTAP Store: lock-free snapshot reads (EBR), background Log Applier & Compactor,
+// Plane 1 LTAP Store: immutable snapshot reads, background Log Applier & Compactor,
 // 16 KB page-aligned zero-copy Arrow export, and OLTP p99 backpressure tracking.
 class LtapStore {
  public:
@@ -236,13 +235,17 @@ class LtapStore {
   // Called on VACUUM or DDL: bumps schema_epoch and invalidates stale segments.
   void invalidate_all_tables();
 
-  // Lock-free atomic snapshot acquisition under EBR ReadGuard.
+  // The returned reference pins exactly this manifest after the lock is released.
   std::shared_ptr<const Manifest> current_manifest() const;
 
   // Exports a consistent zero-copy ArrowArrayStream for `table_name` at `snapshot_lsn`.
   int export_table_arrow_stream(const std::string& table_name,
                                 uint64_t snapshot_lsn,
                                 ArrowArrayStream* out_stream) const;
+
+  // ctx must be a Manifest pinned by the caller for the lifetime of the token.
+  static int c_open_snapshot_stream(void* ctx, const char* table_name,
+                                    uint64_t snapshot_lsn, ArrowArrayStream* out_stream);
 
   // Static C callback suitable for SnapshotToken::open_table_stream
   static int c_open_table_stream(void* ctx, const char* table_name,
@@ -253,13 +256,16 @@ class LtapStore {
   void record_oltp_latency_us(uint64_t us);
   bool is_oltp_under_pressure() const;
 
-  MemoryPool& memory_pool() { return pool_; }
+  MemoryPool& memory_pool() { return *pool_; }
   EpochManager& epoch_manager() { return epoch_mgr_; }
   uint64_t applied_lsn() const { return applied_lsn_.load(std::memory_order_acquire); }
   uint64_t durable_lsn() const { return durable_lsn_.load(std::memory_order_acquire); }
   void mark_durable_lsn(uint64_t lsn) { durable_lsn_.store(lsn, std::memory_order_release); }
 
  private:
+  void publish_locked(std::shared_ptr<const Manifest> next);
+  void invalidate_locked(uint64_t lsn);
+  void mark_applied(uint64_t lsn);
   void applier_loop();
   void apply_batch_locked(const CommittedBatch& batch);
   std::shared_ptr<ColumnarSegment> build_segment(const TableSchema& schema,
@@ -268,11 +274,17 @@ class LtapStore {
                                                  uint64_t lsn,
                                                  bool bitpack_l1);
 
-  MemoryPool pool_;
+  std::shared_ptr<MemoryPool> pool_;
   EpochManager epoch_mgr_;
 
   mutable std::mutex manifest_mu_;
   std::shared_ptr<const Manifest> manifest_;
+  // Writer-only, protected by manifest_mu_. Readers never consult this index.
+  struct Location { size_t segment, row; };
+  using IndexAllocator = PoolAllocator<std::pair<const int64_t, Location>>;
+  using RowIndex = std::unordered_map<int64_t, Location, std::hash<int64_t>,
+                                      std::equal_to<int64_t>, IndexAllocator>;
+  std::unordered_map<std::string, RowIndex> live_rows_;
 
   std::mutex queue_mu_;
   std::condition_variable queue_cv_;
