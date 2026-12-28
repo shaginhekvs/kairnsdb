@@ -3,6 +3,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -151,51 +152,70 @@ struct ColumnarSegment {
   uint64_t max_lsn = 0;
   bool is_l1_compressed = false;
   size_t num_rows = 0;
+  int64_t min_rowid = INT64_MAX;
+  int64_t max_rowid = INT64_MIN;
+  bool rowids_sorted = false;
+  bool rowids_contiguous = false;
   std::vector<int64_t> rowids;
   std::vector<std::shared_ptr<AlignedColumnBuffer>> columns;
+
+  // Returns row offset in [0, num_rows) if rowid exists in this segment, else SIZE_MAX.
+  size_t find_row_offset(int64_t rowid) const;
 };
 
-// Compressed delete vector keyed by SQLite rowid with MVCC watermark LSN.
-class DeleteVector {
- public:
-  void mark_deleted(int64_t rowid, uint64_t lsn = UINT64_MAX) {
-    auto it = deleted_lsn_.find(rowid);
-    if (it == deleted_lsn_.end()) {
-      deleted_lsn_[rowid] = lsn;
-      ++count_;
-    } else if (lsn > it->second) {
-      it->second = lsn;
-    }
+// Immutable per-segment chunked delete bitmap (4 KB CoW blocks = 32,768 rows/block).
+// Clean segments have a null SegmentDeleteMask pointer (0 bytes overhead, 100% zero-copy).
+struct SegmentDeleteMask {
+  static constexpr size_t kWordsPerBlock = 512;  // 512 * 8 = 4096 bytes
+  static constexpr size_t kRowsPerBlock = kWordsPerBlock * 64;  // 32,768 rows
+  struct Block {
+    uint64_t bits[kWordsPerBlock]{};
+  };
+
+  std::vector<std::shared_ptr<const Block>> blocks;  // nullptr block => all 32,768 rows live
+  size_t deleted_count = 0;
+
+  bool is_deleted(size_t row_idx) const {
+    size_t bi = row_idx / kRowsPerBlock;
+    if (bi >= blocks.size() || !blocks[bi]) return false;
+    size_t rem = row_idx % kRowsPerBlock;
+    return ((blocks[bi]->bits[rem >> 6] >> (rem & 63u)) & 1ULL) != 0;
   }
+};
 
-  bool is_deleted_at(int64_t rowid, uint64_t seg_lsn) const {
-    auto it = deleted_lsn_.find(rowid);
-    if (it == deleted_lsn_.end()) return false;
-    return it->second >= seg_lsn;
-  }
+// Immutable segment entry pairing a base ColumnarSegment with its per-segment delete mask
+// and a lazily populated, MemoryPool-budgeted filtered view to avoid repeated double-processing.
+struct SegmentEntry {
+  std::shared_ptr<const ColumnarSegment> base;
+  std::shared_ptr<const SegmentDeleteMask> mask;  // nullptr => 0 deletes
 
-  bool is_deleted(int64_t rowid) const {
-    return deleted_lsn_.find(rowid) != deleted_lsn_.end();
-  }
+  mutable std::mutex filter_mu;
+  mutable std::atomic<bool> has_filtered{false};
+  mutable std::vector<ValueType> cached_resolved_types;
+  mutable std::shared_ptr<const ColumnarSegment> cached_filtered;
 
-  size_t count() const { return count_; }
-  bool empty() const { return count_ == 0; }
-
- private:
-  std::unordered_map<int64_t, uint64_t> deleted_lsn_;
-  size_t count_ = 0;
+  SegmentEntry() = default;
+  explicit SegmentEntry(std::shared_ptr<const ColumnarSegment> b,
+                        std::shared_ptr<const SegmentDeleteMask> m = nullptr)
+      : base(std::move(b)), mask(std::move(m)) {}
 };
 
 struct TableSnapshot {
   TableSchema schema;
   uint64_t schema_epoch = 1;
-  std::vector<std::shared_ptr<const ColumnarSegment>> segments;  // L1 base + L0 deltas
-  std::shared_ptr<const DeleteVector> deleted_rowids;
+  std::vector<std::shared_ptr<const SegmentEntry>> segments;  // L1 base + L0 deltas
   // Per-column bitwise-OR of 5-bit storage-class masks across all segments
   std::vector<uint8_t> combined_type_masks;
   std::vector<int64_t> global_min_i64;
   std::vector<int64_t> global_max_i64;
   size_t total_live_rows = 0;
+
+  bool has_deletes() const {
+    for (const auto& entry : segments) {
+      if (entry->mask && entry->mask->deleted_count > 0) return true;
+    }
+    return false;
+  }
 
   // Checks 3-tier SQLite dynamic typing soundness for column `col_idx`.
   // Returns resolved static Arrow ValueType, or kNull if mixed/unsafe (must fail-closed to SQLite).
@@ -211,10 +231,48 @@ struct Manifest {
   std::unordered_map<std::string, std::shared_ptr<const TableSnapshot>> tables;
 };
 
+class LtapStore;
+
+// Shared control block for active snapshot pins so SnapshotPin::release() is safe
+// even if LtapStore is destroyed before an outstanding SnapshotPin.
+struct SnapshotPinRegistry {
+  struct Entry {
+    std::shared_ptr<const Manifest> manifest;
+    size_t refcount = 0;
+  };
+  std::mutex mu;
+  std::unordered_map<uint64_t, Entry> active;
+};
+
+// RAII pin keeping a specific Manifest alive in LtapStore's SnapshotPinRegistry for tear-free
+// multi-table MVCC reads at a fixed snapshot_lsn while keeping table_provider_ctx == &store.
+class SnapshotPin {
+ public:
+  SnapshotPin() = default;
+  SnapshotPin(std::shared_ptr<SnapshotPinRegistry> registry,
+              std::shared_ptr<const Manifest> manifest);
+  ~SnapshotPin();
+  SnapshotPin(const SnapshotPin&) = delete;
+  SnapshotPin& operator=(const SnapshotPin&) = delete;
+  SnapshotPin(SnapshotPin&& other) noexcept;
+  SnapshotPin& operator=(SnapshotPin&& other) noexcept;
+
+  const std::shared_ptr<const Manifest>& manifest() const { return manifest_; }
+  uint64_t snapshot_lsn() const { return manifest_ ? manifest_->snapshot_lsn : 0; }
+  explicit operator bool() const { return manifest_ != nullptr; }
+  void release();
+
+ private:
+  std::shared_ptr<SnapshotPinRegistry> registry_;
+  std::shared_ptr<const Manifest> manifest_;
+};
+
 // Plane 1 LTAP Store: lock-free snapshot reads (EBR), background Log Applier & Compactor,
 // 16 KB page-aligned zero-copy Arrow export, and OLTP p99 backpressure tracking.
 class LtapStore {
  public:
+  static constexpr size_t kMaxManifestHistory = 64;
+
   explicit LtapStore(size_t memory_limit_bytes = 4ULL * 1024 * 1024 * 1024);
   ~LtapStore();
 
@@ -236,10 +294,12 @@ class LtapStore {
   // Called on VACUUM or DDL: bumps schema_epoch and invalidates stale segments.
   void invalidate_all_tables();
 
-  // Lock-free atomic snapshot acquisition under EBR ReadGuard.
+  // Atomic snapshot acquisition & RAII snapshot pinning for tear-free MVCC reads.
   std::shared_ptr<const Manifest> current_manifest() const;
+  SnapshotPin pin_current_snapshot();
 
   // Exports a consistent zero-copy ArrowArrayStream for `table_name` at `snapshot_lsn`.
+  // Fails closed (-1) if `snapshot_lsn` is unknown/evicted.
   int export_table_arrow_stream(const std::string& table_name,
                                 uint64_t snapshot_lsn,
                                 ArrowArrayStream* out_stream) const;
@@ -260,6 +320,8 @@ class LtapStore {
   void mark_durable_lsn(uint64_t lsn) { durable_lsn_.store(lsn, std::memory_order_release); }
 
  private:
+  void publish_manifest_locked(std::shared_ptr<const Manifest> next);
+  std::shared_ptr<const Manifest> resolve_manifest_for_lsn(uint64_t snapshot_lsn) const;
   void applier_loop();
   void apply_batch_locked(const CommittedBatch& batch);
   std::shared_ptr<ColumnarSegment> build_segment(const TableSchema& schema,
@@ -268,11 +330,13 @@ class LtapStore {
                                                  uint64_t lsn,
                                                  bool bitpack_l1);
 
-  MemoryPool pool_;
+  mutable MemoryPool pool_;
   EpochManager epoch_mgr_;
 
   mutable std::mutex manifest_mu_;
   std::shared_ptr<const Manifest> manifest_;
+  std::shared_ptr<SnapshotPinRegistry> pin_registry_;
+  std::deque<std::shared_ptr<const Manifest>> manifest_history_;
 
   std::mutex queue_mu_;
   std::condition_variable queue_cv_;

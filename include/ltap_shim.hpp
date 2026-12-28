@@ -122,6 +122,7 @@ class LtapStmt {
 
   // Plane 2 execution handles
   void* compiled_plan_ = nullptr;
+  SnapshotPin active_snapshot_pin_;
   ArrowArrayStream stream_{};
   bool stream_active_ = false;
   ArrowSchema schema_{};

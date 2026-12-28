@@ -116,6 +116,7 @@ void LtapStmt::release_arrow_state() {
     stream_.release(&stream_);
   }
   stream_active_ = false;
+  active_snapshot_pin_.release();
   olap_executed_ = false;
 }
 
@@ -247,7 +248,8 @@ int LtapStmt::execute_olap() {
   }
 
   EpochManager::ReadGuard ebr_guard(conn_.store().epoch_manager());
-  auto manifest = conn_.store().current_manifest();
+  active_snapshot_pin_ = conn_.store().pin_current_snapshot();
+  const auto& manifest = active_snapshot_pin_.manifest();
 
   SnapshotToken snap{};
   snap.snapshot_lsn = manifest->snapshot_lsn;
@@ -263,6 +265,7 @@ int LtapStmt::execute_olap() {
                                           &snap, &stream_, &err_msg);
   conn_.unregister_active_stmt(this);
   if (rc != 0) {
+    active_snapshot_pin_.release();
     if (err_msg) {
       fprintf(stderr, "[ltap_shim] plugin execute error: %s\n", err_msg);
       if (conn_.plugin()->vtable.free_error)
@@ -271,7 +274,10 @@ int LtapStmt::execute_olap() {
     return SQLITE_ERROR;
   }
   stream_active_ = true;
-  if (stream_.get_schema(&stream_, &schema_) != 0) return SQLITE_ERROR;
+  if (stream_.get_schema(&stream_, &schema_) != 0) {
+    release_arrow_state();
+    return SQLITE_ERROR;
+  }
   schema_active_ = true;
   text_scratch_.resize(static_cast<size_t>(schema_.n_children));
   olap_executed_ = true;
