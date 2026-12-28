@@ -107,7 +107,8 @@ bool LoadedPlugin::load(const std::string& dylib_path, const std::string& config
   unload();
   dl_handle = dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (!dl_handle) {
-    err = dlerror() ? dlerror() : "dlopen failed";
+    const char* dl_err = dlerror();
+    err = dl_err ? dl_err : "dlopen failed";
     return false;
   }
   auto init_fn = reinterpret_cast<sqlite_ltap_plugin_init_fn>(

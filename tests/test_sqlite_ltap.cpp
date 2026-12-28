@@ -938,6 +938,174 @@ void test_mvcc_delete_vector_and_stream(const std::string& build_dir) {
   }
 }
 
+void test_native_wal_parity_temp_alias_and_lifetimes(const std::string& build_dir) {
+  // 1. MemoryPool overflow guard & LoadedPlugin::load error path (dlerror single-call fix)
+  {
+    MemoryPool mp(1024 * 1024);
+    CHECK(mp.allocate_aligned(SIZE_MAX, kPageAlign) == nullptr);
+    CHECK(mp.oom_rejections() == 1);
+    LoadedPlugin bad_plugin;
+    std::string dl_err;
+    CHECK(!bad_plugin.load("/nonexistent/plugin_does_not_exist.dylib", "{}", dl_err));
+    CHECK(!dl_err.empty());
+  }
+
+  // 2. ArrowArrayStream + ArrowArray outliving LtapStore (shared_ptr<MemoryPool> safety)
+  {
+    ArrowArrayStream stream{};
+    ArrowArray batch{};
+    {
+      auto temp_store = std::make_shared<LtapStore>();
+      TableSchema ts;
+      ts.name = "ephem";
+      ts.columns = {{"k", ValueType::kInt64}};
+      temp_store->register_table(ts);
+      temp_store->ingest_initial_rows("ephem", {1, 2, 3},
+                                      {{RowValue::make_int(11)}, {RowValue::make_int(22)}, {RowValue::make_int(33)}},
+                                      1);
+      CHECK(temp_store->export_table_arrow_stream("ephem", 1, &stream) == 0);
+      CHECK(stream.get_next(&stream, &batch) == 0);
+      CHECK(batch.release != nullptr && batch.length == 3);
+    }  // temp_store destroyed here!
+    const auto* vals = static_cast<const int64_t*>(batch.children[0]->buffers[1]);
+    CHECK(vals[0] == 11 && vals[1] == 22 && vals[2] == 33);
+    batch.release(&batch);
+    stream.release(&stream);
+  }
+
+  // 3. Live SQLite WAL capture (INSERT/UPDATE/DELETE), savepoints, rollback, TEMP shadowing,
+  //    explicit `rowid` column alias, and shared-store second connection strict_ryow.
+  std::string db_path = "/tmp/test_ltap_wal_parity.db";
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+
+  auto store = std::make_shared<LtapStore>();
+  RouterConfig cfg;
+  cfg.min_rows_for_olap = 50;
+  cfg.strict_ryow = true;
+  cfg.enable_eqp_index_guard = false;
+
+  LtapConnection conn1(db_path, store, cfg);
+  CHECK(conn1.open() == SQLITE_OK);
+  std::string err;
+  CHECK(conn1.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+
+  CHECK(conn1.exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amt REAL, note TEXT);") == SQLITE_OK);
+  CHECK(conn1.exec("CREATE TABLE ralias (rowid TEXT, v INTEGER);") == SQLITE_OK);
+  CHECK(conn1.exec("BEGIN;") == SQLITE_OK);
+  for (int i = 1; i <= 100; ++i) {
+    CHECK(conn1.exec("INSERT INTO ledger VALUES (" + std::to_string(i) + ", 10.0, 'n" +
+                     std::to_string(i) + "');") == SQLITE_OK);
+    CHECK(conn1.exec("INSERT INTO ralias VALUES ('r" + std::to_string(i) + "', " +
+                     std::to_string(i) + ");") == SQLITE_OK);
+  }
+  CHECK(conn1.exec("COMMIT;") == SQLITE_OK);
+  CHECK(conn1.sync_existing_tables() == SQLITE_OK);
+
+  // Explicit `rowid` column alias must sync via `_rowid_` and accelerate cleanly!
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(v) FROM ralias;");
+    CHECK(st->routed_to_olap());
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(st->column_int64(0) == 100 && st->column_int64(1) == 5050);
+  }
+
+  // Live WAL transaction with savepoint rollback + surviving UPDATE/DELETE/INSERT + BLOB/NULL
+  CHECK(conn1.exec("BEGIN;") == SQLITE_OK);
+  CHECK(conn1.exec("DELETE FROM ledger WHERE id = 1;") == SQLITE_OK);
+  CHECK(conn1.exec("UPDATE ledger SET amt = 50.0, note = NULL WHERE id = 2;") == SQLITE_OK);
+  CHECK(conn1.exec("SAVEPOINT sp1;") == SQLITE_OK);
+  CHECK(conn1.exec("INSERT INTO ledger VALUES (999, 9999.0, 'rolled_back');") == SQLITE_OK);
+  CHECK(conn1.exec("ROLLBACK TO sp1;") == SQLITE_OK);
+  CHECK(conn1.exec("RELEASE sp1;") == SQLITE_OK);
+  CHECK(conn1.exec("INSERT INTO ledger VALUES (101, 25.0, 'new101');") == SQLITE_OK);
+  CHECK(conn1.exec("COMMIT;") == SQLITE_OK);
+
+  // Authorizer DDL invalidation + OR FAIL partial-statement invalidation + resync
+  {
+    std::string err_msg;
+    CHECK(conn1.exec("INSERT OR FAIL INTO ledger VALUES (200, 1.0, 'ok'), (2, 1.0, 'dup_pk');", &err_msg) != SQLITE_OK);
+    CHECK(!err_msg.empty());
+    CHECK(conn1.exec("DELETE FROM ledger WHERE id = 200;") == SQLITE_OK);
+    CHECK(conn1.sync_existing_tables() == SQLITE_OK);
+  }
+
+  // Expected: 100 - 1 + 1 = 100 rows; sum = 98*10 + 50 + 25 = 1055.0 (BEFORE compact_now!)
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+    CHECK(st->routed_to_olap());
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(st->column_int64(0) == 100);
+    CHECK(std::fabs(st->column_double(1) - 1055.0) < 1e-6);
+    CHECK(st->step() == SQLITE_DONE);
+    // Exhausted statement stays SQLITE_DONE until reset()
+    CHECK(st->step() == SQLITE_DONE);
+  }
+
+  // Shared-store second connection with strict_ryow sees conn1's WAL commit immediately
+  {
+    LtapConnection conn2(db_path, store, cfg);
+    CHECK(conn2.open() == SQLITE_OK);
+    CHECK(conn2.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+    {
+      auto st2 = conn2.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+      CHECK(st2->routed_to_olap());
+      CHECK(st2->step() == SQLITE_ROW);
+      CHECK(st2->column_int64(0) == 100);
+      CHECK(std::fabs(st2->column_double(1) - 1055.0) < 1e-6);
+    }
+    conn2.close();
+  }
+
+  // TEMP table shadowing: prepare before TEMP table exists, create TEMP table, then step -> fallback!
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+    CHECK(st->routed_to_olap());
+    CHECK(conn1.exec("CREATE TEMP TABLE ledger (id INTEGER, amt REAL);") == SQLITE_OK);
+    CHECK(conn1.exec("INSERT INTO temp.ledger VALUES (1, 777.0);") == SQLITE_OK);
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(!st->routed_to_olap());
+    CHECK(st->fallback_reason() == FallbackReason::kTempSchema);
+    CHECK(st->column_int64(0) == 1);
+    CHECK(std::fabs(st->column_double(1) - 777.0) < 1e-6);
+  }
+  CHECK(conn1.exec("DROP TABLE temp.ledger;") == SQLITE_OK);
+
+  // Full transaction rollback must not leak staged deltas into Plane 1
+  CHECK(conn1.exec("BEGIN;") == SQLITE_OK);
+  CHECK(conn1.exec("DELETE FROM ledger WHERE id = 3;") == SQLITE_OK);
+  CHECK(conn1.exec("ROLLBACK;") == SQLITE_OK);
+  {
+    auto st = conn1.prepare("SELECT COUNT(*), SUM(amt) FROM ledger;");
+    CHECK(st->routed_to_olap());
+    CHECK(st->step() == SQLITE_ROW);
+    CHECK(st->column_int64(0) == 100);
+    CHECK(std::fabs(st->column_double(1) - 1055.0) < 1e-6);
+  }
+
+  // DataFusion ABA resync regression check (repeated invalidate + sync must never return stale cache)
+  std::string df_plugin = "/Users/keshavsingh/Documents/CodingStuff/kairnsdb/plugins/datafusion/target/release/libltap_datafusion.dylib";
+  if (std::filesystem::exists(df_plugin)) {
+    CHECK(conn1.load_plugin(df_plugin, "{}", err));
+    for (int trial = 1; trial <= 5; ++trial) {
+      double val = 10.0 * trial;
+      CHECK(conn1.exec("UPDATE ledger SET amt = " + std::to_string(val) + ";") == SQLITE_OK);
+      store->invalidate_all_tables();
+      CHECK(conn1.sync_existing_tables() == SQLITE_OK);
+      auto st = conn1.prepare("SELECT SUM(amt) FROM ledger;");
+      CHECK(st->routed_to_olap());
+      CHECK(st->step() == SQLITE_ROW);
+      CHECK(std::fabs(st->column_double(0) - (100.0 * val)) < 1e-6);
+    }
+  }
+
+  conn1.close();
+  std::filesystem::remove(db_path);
+  std::filesystem::remove(db_path + "-wal");
+  std::filesystem::remove(db_path + "-shm");
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_memory_pool_and_bump_arena();
@@ -954,6 +1122,7 @@ int main(int argc, char** argv) {
   }
   test_route_report_count_distinct_and_null_parity(build_dir);
   test_all_sqlite_features_and_eqp_index_guard(build_dir);
+  test_native_wal_parity_temp_alias_and_lifetimes(build_dir);
   test_metal_uma_zero_copy_vs_neon_simd();
   std::cout << "ALL TESTS PASSED (" << g_pass << " assertions)\n";
   return 0;
