@@ -57,6 +57,12 @@ Initial synchronization uses SQLite 3.37+ table metadata and an unshadowed
 
 ### Capturing SQLite writes
 
+WAL capture preserves the SQLite storage class of NUMERIC and DECIMAL
+values. Only REAL affinity requires restoring integral on-disk values to
+floating point. Tables without a compatible Arrow layout stay on SQLite.
+Compaction skips those tables to preserve their original type and range
+checks until a fresh synchronization.
+
 Use the connection's `exec` or prepared statements for writes and transaction
 control. The shim copies row images with SQLite's optional pre-update API,
 tracks savepoints and publishes one batch after the main database WAL commit.

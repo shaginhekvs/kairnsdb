@@ -973,6 +973,62 @@ void test_sql_capture(const std::string& build_dir) {
     CHECK(q->step() == SQLITE_ROW && q->column_double(0) == 6.0);
     CHECK(q->routed_to_olap());
   }
+
+  // INTEGER values in NUMERIC and DECIMAL columns must remain exact through
+  // WAL replay. These two adjacent integers have the same double representation.
+  CHECK(db.exec("CREATE TABLE measurements(x NUMERIC, y DECIMAL(24,0), z REAL)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  CHECK(db.exec("INSERT INTO measurements VALUES (9007199254740992, -9007199254740992, 1),"
+                " (9007199254740993, -9007199254740993, 2)") == SQLITE_OK);
+  CHECK(store->wait_for_lsn(db.last_committed_lsn()));
+  auto verify_numeric = [&] {
+    const char* sql = "SELECT COUNT(DISTINCT x), COUNT(DISTINCT y), MAX(x), MIN(y) FROM measurements";
+    sqlite3_stmt* expected = nullptr;
+    CHECK(sqlite3_prepare_v2(db.raw_db(), sql, -1, &expected, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(expected) == SQLITE_ROW);
+    auto q = db.prepare(sql);
+    CHECK(q->step() == SQLITE_ROW && q->routed_to_olap());
+    for (int c = 0; c < 4; ++c) {
+      CHECK(sqlite3_column_type(expected, c) == SQLITE_INTEGER);
+      CHECK(q->column_type(c) == sqlite3_column_type(expected, c));
+      CHECK(q->column_int64(c) == sqlite3_column_int64(expected, c));
+    }
+    CHECK(sqlite3_finalize(expected) == SQLITE_OK);
+    CHECK(q->step() == SQLITE_DONE);
+    const auto snapshot = store->current_manifest()->tables.at("measurements");
+    for (const auto& seg : snapshot->segments) {
+      CHECK(seg->columns[0]->physical_type == ValueType::kInt64);
+      CHECK(seg->columns[1]->physical_type == ValueType::kInt64);
+      CHECK(seg->columns[2]->physical_type == ValueType::kDouble);
+    }
+  };
+  CHECK(db.load_plugin(build_dir + "/libltap_duckdb.dylib", "{}", err));
+  verify_numeric();
+  CHECK(db.exec("UPDATE measurements SET x=9007199254740995 WHERE rowid=2") == SQLITE_OK);
+  CHECK(store->wait_for_lsn(db.last_committed_lsn()));
+  verify_numeric();
+  store->compact_now("measurements");
+  verify_numeric();
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  verify_numeric();
+
+  // A mixed segment may use a double buffer even though its original integer
+  // range makes promotion unsafe. Compaction must retain the fallback.
+  CHECK(db.exec("CREATE TABLE mixed_values(x NUMERIC)") == SQLITE_OK);
+  CHECK(db.sync_existing_tables() == SQLITE_OK);
+  CHECK(db.exec("INSERT INTO mixed_values VALUES(9007199254740992),(9007199254740993),(1.5);"
+                "INSERT INTO mixed_values VALUES(4.5)") == SQLITE_OK);
+  CHECK(store->wait_for_lsn(db.last_committed_lsn()));
+  auto verify_mixed = [&] {
+    auto q = db.prepare("SELECT COUNT(DISTINCT x) FROM mixed_values");
+    CHECK(q->step() == SQLITE_ROW && q->column_type(0) == SQLITE_INTEGER);
+    CHECK(q->column_int64(0) == 4);
+    CHECK(!q->routed_to_olap() && q->fallback_reason() == FallbackReason::kMixedColumnTypeUnsafe);
+    CHECK(q->step() == SQLITE_DONE);
+  };
+  verify_mixed();
+  store->compact_now("mixed_values");
+  verify_mixed();
   db.close();
   std::filesystem::remove(path);
 }

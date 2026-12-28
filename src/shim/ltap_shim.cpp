@@ -54,14 +54,15 @@ ValueType infer_declared_type(const char* decl) {
   if (!decl) return ValueType::kNull;
   std::string u = upper_trim(decl);
   if (u.find("INT") != std::string::npos) return ValueType::kInt64;
-  if (u.find("REAL") != std::string::npos || u.find("FLOA") != std::string::npos ||
-      u.find("DOUB") != std::string::npos || u.find("DEC") != std::string::npos ||
-      u.find("NUM") != std::string::npos)
-    return ValueType::kDouble;
   if (u.find("CHAR") != std::string::npos || u.find("CLOB") != std::string::npos ||
       u.find("TEXT") != std::string::npos || u.find("DATE") != std::string::npos)
     return ValueType::kText;
   if (u.find("BLOB") != std::string::npos) return ValueType::kBlob;
+  if (u.find("REAL") != std::string::npos || u.find("FLOA") != std::string::npos ||
+      u.find("DOUB") != std::string::npos)
+    return ValueType::kDouble;
+  // NUMERIC affinity (including DECIMAL) can retain exact 64-bit integers.
+  // Let the observed storage classes determine the Arrow type.
   return ValueType::kNull;
 }
 
@@ -551,8 +552,7 @@ int LtapConnection::authorize(void* ctx, int op, const char* first, const char* 
     effects->savepoint_op = first;
     effects->name = second;
   } else if (op == SQLITE_ALTER_TABLE || op == SQLITE_DROP_TABLE ||
-             op == SQLITE_DROP_VTABLE || op == SQLITE_CREATE_TEMP_TABLE ||
-             op == SQLITE_CREATE_TEMP_VIEW || op == SQLITE_ATTACH || op == SQLITE_DETACH) {
+             op == SQLITE_DROP_VTABLE || op == SQLITE_ATTACH || op == SQLITE_DETACH) {
     effects->invalidate = true;
   }
   return SQLITE_OK;
