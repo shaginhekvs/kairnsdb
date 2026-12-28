@@ -187,7 +187,8 @@ void SnapshotPin::release() {
 // LtapStore Implementation
 // ---------------------------------------------------------------------------
 LtapStore::LtapStore(size_t memory_limit_bytes)
-    : pool_(memory_limit_bytes), pin_registry_(std::make_shared<SnapshotPinRegistry>()) {
+    : pool_(std::make_shared<MemoryPool>(memory_limit_bytes)),
+      pin_registry_(std::make_shared<SnapshotPinRegistry>()) {
   manifest_ = std::make_shared<Manifest>();
   manifest_history_.push_back(manifest_);
   applier_thread_ = std::thread([this]() {
@@ -273,7 +274,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
 
   for (size_t c = 0; c < ncols; ++c) {
     auto col = std::make_shared<AlignedColumnBuffer>();
-    col->pool = &pool_;
+    col->pool = pool_;
     col->row_count = n;
 
     uint8_t mask = 0;
@@ -305,7 +306,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
     // Validity bitmap (16 KB page-aligned)
     if (n > 0) {
       col->validity_bytes = (n + 7) / 8;
-      col->validity = static_cast<uint8_t*>(pool_.allocate_aligned(col->validity_bytes, kPageAlign));
+      col->validity = static_cast<uint8_t*>(pool_->allocate_aligned(col->validity_bytes, kPageAlign));
       if (col->validity) {
         std::memset(col->validity, 0, col->validity_bytes);
         for (size_t r = 0; r < n; ++r) {
@@ -319,7 +320,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
 
     if (n > 0 && phys == ValueType::kInt64) {
       col->data_bytes = n * sizeof(int64_t);
-      auto* arr = static_cast<int64_t*>(pool_.allocate_aligned(col->data_bytes, kPageAlign));
+      auto* arr = static_cast<int64_t*>(pool_->allocate_aligned(col->data_bytes, kPageAlign));
       col->data = arr;
       for (size_t r = 0; r < n; ++r) {
         const RowValue& v = (c < rows[r].size()) ? rows[r][c] : RowValue::make_null();
@@ -330,7 +331,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
         uint8_t bw = 64;
         size_t pbytes = bitpack_encode_i64(arr, n, base, bw, nullptr);
         if (bw < 48 && pbytes > 0) {
-          col->packed_data = static_cast<uint8_t*>(pool_.allocate_aligned(pbytes, kPageAlign));
+          col->packed_data = static_cast<uint8_t*>(pool_->allocate_aligned(pbytes, kPageAlign));
           if (col->packed_data) {
             bitpack_encode_i64(arr, n, base, bw, col->packed_data);
             col->packed_bytes = pbytes;
@@ -342,7 +343,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
       }
     } else if (n > 0 && phys == ValueType::kDouble) {
       col->data_bytes = n * sizeof(double);
-      auto* arr = static_cast<double*>(pool_.allocate_aligned(col->data_bytes, kPageAlign));
+      auto* arr = static_cast<double*>(pool_->allocate_aligned(col->data_bytes, kPageAlign));
       col->data = arr;
       for (size_t r = 0; r < n; ++r) {
         const RowValue& v = (c < rows[r].size()) ? rows[r][c] : RowValue::make_null();
@@ -352,7 +353,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
       }
     } else if (n > 0 && (phys == ValueType::kText || phys == ValueType::kBlob)) {
       col->offsets_bytes = (n + 1) * sizeof(int32_t);
-      col->offsets = static_cast<int32_t*>(pool_.allocate_aligned(col->offsets_bytes, kPageAlign));
+      col->offsets = static_cast<int32_t*>(pool_->allocate_aligned(col->offsets_bytes, kPageAlign));
       size_t total_len = 0;
       for (size_t r = 0; r < n; ++r) {
         col->offsets[r] = static_cast<int32_t>(total_len);
@@ -361,7 +362,7 @@ std::shared_ptr<ColumnarSegment> LtapStore::build_segment(
       }
       col->offsets[n] = static_cast<int32_t>(total_len);
       col->data_bytes = std::max<size_t>(1, total_len);
-      auto* buf = static_cast<char*>(pool_.allocate_aligned(col->data_bytes, kPageAlign));
+      auto* buf = static_cast<char*>(pool_->allocate_aligned(col->data_bytes, kPageAlign));
       col->data = buf;
       size_t pos = 0;
       for (size_t r = 0; r < n; ++r) {
@@ -440,10 +441,12 @@ void LtapStore::applier_loop() {
       local.swap(pending_queue_);
     }
     for (const auto& batch : local) {
-      std::lock_guard<std::mutex> mlk(manifest_mu_);
-      apply_batch_locked(batch);
+      {
+        std::lock_guard<std::mutex> mlk(manifest_mu_);
+        apply_batch_locked(batch);
+      }
+      epoch_mgr_.try_reclaim();
     }
-    epoch_mgr_.try_reclaim();
   }
 }
 
@@ -674,12 +677,15 @@ void LtapStore::compact_now(const std::string& table_name) {
 }
 
 void LtapStore::invalidate_all_tables() {
-  std::lock_guard<std::mutex> lk(manifest_mu_);
-  auto next = std::make_shared<Manifest>();
-  next->snapshot_lsn = std::max(manifest_->snapshot_lsn + 1,
-                                next_lsn_.fetch_add(1, std::memory_order_acq_rel));
-  next->schema_epoch = manifest_->schema_epoch + 1;
-  publish_manifest_locked(next);
+  {
+    std::lock_guard<std::mutex> lk(manifest_mu_);
+    auto next = std::make_shared<Manifest>();
+    next->snapshot_lsn = std::max(manifest_->snapshot_lsn + 1,
+                                  next_lsn_.fetch_add(1, std::memory_order_acq_rel));
+    next->schema_epoch = manifest_->schema_epoch + 1;
+    publish_manifest_locked(next);
+  }
+  epoch_mgr_.try_reclaim();
 }
 
 std::shared_ptr<const Manifest> LtapStore::current_manifest() const {
@@ -741,7 +747,7 @@ namespace {
 
 struct TableArrowStreamState {
   std::shared_ptr<const TableSnapshot> snap;
-  MemoryPool* pool = nullptr;
+  std::shared_ptr<MemoryPool> pool;
   std::vector<ValueType> resolved_types;
   size_t seg_idx = 0;
   std::string last_err;
@@ -804,8 +810,8 @@ static std::vector<RowRun> build_live_runs(size_t num_rows, const SegmentDeleteM
 }
 
 static std::shared_ptr<const ColumnarSegment> filter_and_coerce_segment(
-    MemoryPool& pool, const ColumnarSegment& base, const SegmentDeleteMask* mask,
-    const std::vector<ValueType>& resolved_types) {
+    const std::shared_ptr<MemoryPool>& pool, const ColumnarSegment& base,
+    const SegmentDeleteMask* mask, const std::vector<ValueType>& resolved_types) {
   auto runs = build_live_runs(base.num_rows, mask);
   size_t live_count = 0;
   for (const auto& run : runs) live_count += run.len;
@@ -826,14 +832,14 @@ static std::shared_ptr<const ColumnarSegment> filter_and_coerce_segment(
     ValueType target = (c < resolved_types.size()) ? resolved_types[c] : src.physical_type;
 
     auto dst = std::make_shared<AlignedColumnBuffer>();
-    dst->pool = &pool;
+    dst->pool = pool;
     dst->physical_type = target;
     dst->type_mask = src.type_mask;
     dst->row_count = live_count;
 
     // 1. Validity bitmap (16 KB page-aligned)
     dst->validity_bytes = (live_count + 7) / 8;
-    dst->validity = static_cast<uint8_t*>(pool.allocate_aligned(dst->validity_bytes, kPageAlign));
+    dst->validity = static_cast<uint8_t*>(pool->allocate_aligned(dst->validity_bytes, kPageAlign));
     if (!dst->validity) return nullptr;
 
     if (src.null_count == 0 && src.validity) {
@@ -861,7 +867,7 @@ static std::shared_ptr<const ColumnarSegment> filter_and_coerce_segment(
     // 2. Column data buffers with contiguous-run bulk memcpy & schema type coercion
     if (target == ValueType::kInt64) {
       dst->data_bytes = live_count * sizeof(int64_t);
-      auto* arr = static_cast<int64_t*>(pool.allocate_aligned(dst->data_bytes, kPageAlign));
+      auto* arr = static_cast<int64_t*>(pool->allocate_aligned(dst->data_bytes, kPageAlign));
       if (!arr) return nullptr;
       dst->data = arr;
       if (src.physical_type == ValueType::kInt64 && src.data) {
@@ -876,7 +882,7 @@ static std::shared_ptr<const ColumnarSegment> filter_and_coerce_segment(
       }
     } else if (target == ValueType::kDouble) {
       dst->data_bytes = live_count * sizeof(double);
-      auto* arr = static_cast<double*>(pool.allocate_aligned(dst->data_bytes, kPageAlign));
+      auto* arr = static_cast<double*>(pool->allocate_aligned(dst->data_bytes, kPageAlign));
       if (!arr) return nullptr;
       dst->data = arr;
       if (src.physical_type == ValueType::kDouble && src.data) {
@@ -899,7 +905,7 @@ static std::shared_ptr<const ColumnarSegment> filter_and_coerce_segment(
       }
     } else if (target == ValueType::kText || target == ValueType::kBlob) {
       dst->offsets_bytes = (live_count + 1) * sizeof(int32_t);
-      dst->offsets = static_cast<int32_t*>(pool.allocate_aligned(dst->offsets_bytes, kPageAlign));
+      dst->offsets = static_cast<int32_t*>(pool->allocate_aligned(dst->offsets_bytes, kPageAlign));
       if (!dst->offsets) return nullptr;
 
       if ((src.physical_type == ValueType::kText || src.physical_type == ValueType::kBlob) &&
@@ -910,7 +916,7 @@ static std::shared_ptr<const ColumnarSegment> filter_and_coerce_segment(
               src.offsets[run.start + run.len] - src.offsets[run.start]);
         }
         dst->data_bytes = std::max<size_t>(1, total_bytes);
-        auto* buf = static_cast<char*>(pool.allocate_aligned(dst->data_bytes, kPageAlign));
+        auto* buf = static_cast<char*>(pool->allocate_aligned(dst->data_bytes, kPageAlign));
         if (!buf) return nullptr;
         dst->data = buf;
 
@@ -934,7 +940,7 @@ static std::shared_ptr<const ColumnarSegment> filter_and_coerce_segment(
       } else {
         std::memset(dst->offsets, 0, dst->offsets_bytes);
         dst->data_bytes = 1;
-        dst->data = pool.allocate_aligned(1, kPageAlign);
+        dst->data = pool->allocate_aligned(1, kPageAlign);
         if (!dst->data) return nullptr;
         std::memset(dst->data, 0, 1);
       }
@@ -1058,7 +1064,7 @@ static int stream_get_next(ArrowArrayStream* stream, ArrowArray* out) {
       }
       if (!seg) {
         auto filtered = filter_and_coerce_segment(
-            *st->pool, *base, entry->mask.get(), st->resolved_types);
+            st->pool, *base, entry->mask.get(), st->resolved_types);
         if (!filtered) {
           st->last_err = "MemoryPool OOM filtering segment";
           return -1;
@@ -1144,7 +1150,7 @@ int LtapStore::export_table_arrow_stream(const std::string& table_name,
   if (it == m->tables.end()) return -1;
   auto* st = new TableArrowStreamState();
   st->snap = it->second;
-  st->pool = &pool_;
+  st->pool = pool_;
   const size_t ncols = st->snap->schema.columns.size();
   st->resolved_types.resize(ncols, ValueType::kInt64);
   for (size_t i = 0; i < ncols; ++i) {

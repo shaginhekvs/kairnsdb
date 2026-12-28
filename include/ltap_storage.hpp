@@ -116,7 +116,7 @@ struct AlignedColumnBuffer {
   double min_f64 = 1e308;
   double max_f64 = -1e308;
 
-  MemoryPool* pool = nullptr;
+  std::shared_ptr<MemoryPool> pool;
   uint8_t* validity = nullptr;
   size_t validity_bytes = 0;
   void* data = nullptr;
@@ -313,7 +313,7 @@ class LtapStore {
   void record_oltp_latency_us(uint64_t us);
   bool is_oltp_under_pressure() const;
 
-  MemoryPool& memory_pool() { return pool_; }
+  MemoryPool& memory_pool() { return *pool_; }
   EpochManager& epoch_manager() { return epoch_mgr_; }
   uint64_t applied_lsn() const { return applied_lsn_.load(std::memory_order_acquire); }
   uint64_t durable_lsn() const { return durable_lsn_.load(std::memory_order_acquire); }
@@ -330,7 +330,7 @@ class LtapStore {
                                                  uint64_t lsn,
                                                  bool bitpack_l1);
 
-  mutable MemoryPool pool_;
+  std::shared_ptr<MemoryPool> pool_;
   EpochManager epoch_mgr_;
 
   mutable std::mutex manifest_mu_;

@@ -87,10 +87,10 @@ void test_epoch_based_reclamation() {
     CHECK(ebr.try_reclaim() == 0);
     CHECK(freed.load() == 0);
   }
-  // Reader released; global epoch is 3, retired at 2 < 3 -> must reclaim!
-  CHECK(ebr.try_reclaim() == 1);
+  // Reader released; ~ReadGuard() automatically drains retired items on guard exit!
   CHECK(freed.load() == 1);
   CHECK(ebr.reclaimed_total() == 1);
+  CHECK(ebr.try_reclaim() == 0);
 }
 
 void test_bitpacking_roundtrip() {

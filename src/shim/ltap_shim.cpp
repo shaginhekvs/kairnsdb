@@ -121,6 +121,7 @@ void LtapStmt::release_arrow_state() {
 }
 
 int LtapStmt::prepare() {
+  if (compiled_plan_ || sqlite_stmt_) return SQLITE_OK;
   uint64_t caps = conn_.plugin() ? conn_.plugin()->caps.capability_flags : 0;
   auto manifest = conn_.store().current_manifest();
   bool dirty = conn_.is_in_dirty_transaction();
@@ -295,9 +296,13 @@ int LtapStmt::step() {
     return rc;
   }
 
+  if (exhausted_) return SQLITE_DONE;
   if (!olap_executed_) {
     int rc = execute_olap();
-    if (rc != SQLITE_OK) return rc;
+    if (rc != SQLITE_OK) {
+      release_arrow_state();
+      return rc;
+    }
     if (!is_olap_) return sqlite3_step(sqlite_stmt_);
   }
 
@@ -312,8 +317,15 @@ int LtapStmt::step() {
     batch_active_ = false;
     cur_row_in_batch_ = -1;
     std::memset(&cur_batch_, 0, sizeof(cur_batch_));
-    if (stream_.get_next(&stream_, &cur_batch_) != 0) return SQLITE_ERROR;
-    if (!cur_batch_.release) return SQLITE_DONE;
+    if (stream_.get_next(&stream_, &cur_batch_) != 0) {
+      release_arrow_state();
+      return SQLITE_ERROR;
+    }
+    if (!cur_batch_.release) {
+      release_arrow_state();
+      exhausted_ = true;
+      return SQLITE_DONE;
+    }
     batch_active_ = true;
     if (cur_batch_.length > 0) {
       cur_row_in_batch_ = 0;
@@ -327,6 +339,7 @@ int LtapStmt::reset() {
     return sqlite_stmt_ ? sqlite3_reset(sqlite_stmt_) : SQLITE_OK;
   }
   release_arrow_state();
+  exhausted_ = false;
   bind_types_changed_ = false;
   return SQLITE_OK;
 }
