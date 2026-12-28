@@ -39,9 +39,10 @@ typedef struct {
   uint32_t wal_salt1;
   uint32_t wal_salt2;
   const char* manifest_json;    // Optional serialized segment manifest
-  void* table_provider_ctx;     // Opaque pointer to Plane 1 LTAP Store
+  void* table_provider_ctx;     // Opaque context. Only pass to open_table_stream.
   // Opens a zero-copy ArrowArrayStream for the given table at snapshot_lsn
-  // (already merging Base L1 + Delta L0 and applying RoaringBitmap delete vectors).
+  // with obsolete versions removed. Each open creates an independent cursor.
+  // The first get_next binds a single consumer. Quiesce callers before release.
   int (*open_table_stream)(void* ctx, const char* table_name,
                            uint64_t snapshot_lsn,
                            struct ArrowArrayStream* out_stream);
