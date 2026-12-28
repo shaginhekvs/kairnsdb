@@ -937,6 +937,54 @@ void test_sql_capture(const std::string& build_dir) {
   std::filesystem::remove(path);
 }
 
+void test_segment_deletes() {
+  LtapStore store;
+  TableSchema t;
+  t.name = "t";
+  t.columns = {{"x", ValueType::kInt64}};
+  store.register_table(t);
+  store.ingest_initial_rows("t", {90, -1, 8, 42},
+      {{RowValue::make_int(1)}, {RowValue::make_int(2)},
+       {RowValue::make_int(3)}, {RowValue::make_int(4)}});
+  auto snapshot = [&] { return store.current_manifest()->tables.at("t"); };
+  auto base = snapshot();
+  apply(store, {{"t",42,0,DeltaOp::kDelete,{}},
+                {"t",-1,-1,DeltaOp::kUpdate,{RowValue::make_int(5)}}});
+  auto first = snapshot();
+  const auto& hidden = first->deleted_rowids->positions(0);
+  CHECK(base->deleted_rowids->empty() && hidden.size() == 2 && hidden[0] == 1 && hidden[1] == 3);
+  apply(store, {{"t",0,42,DeltaOp::kInsert,{RowValue::make_int(6)}}});
+  CHECK(snapshot()->deleted_rowids == first->deleted_rowids);
+  apply(store, {{"t",-1,0,DeltaOp::kDelete,{}}});
+  auto second = snapshot();
+  CHECK(&second->deleted_rowids->positions(0) == &hidden);
+  CHECK(first->deleted_rowids->positions(1).empty());
+  CHECK(second->deleted_rowids->positions(1).at(0) == 0);
+  apply(store, {{"t",8,0,DeltaOp::kDelete,{}}, {"t",90,0,DeltaOp::kDelete,{}}});
+  CHECK(snapshot()->deleted_rowids->count() == 5 && snapshot()->total_live_rows == 1);
+  ArrowArrayStream in{};
+  CHECK(store.export_table_arrow_stream("t", store.applied_lsn(), &in) == 0);
+  ArrowArray b{};
+  CHECK(in.get_next(&in, &b) == 0 && b.release && b.length == 1);
+  CHECK(b.children[0]->offset == 0 && static_cast<const int64_t*>(b.children[0]->buffers[1])[0] == 6);
+  b.release(&b);
+  CHECK(in.get_next(&in, &b) == 0 && !b.release);
+  in.release(&in);
+  store.compact_now();
+  CHECK(snapshot()->deleted_rowids->empty() && snapshot()->segments.size() == 1);
+  apply(store, {{"t",42,0,DeltaOp::kDelete,{}}});
+  CHECK(snapshot()->deleted_rowids->positions(0).at(0) == 0);
+  CHECK(snapshot()->total_live_rows == 0);
+  store.compact_now();
+  CHECK(snapshot()->segments.empty());
+  CHECK(hidden[0] == 1 && hidden[1] == 3);
+  apply(store, {{"t",123,0,DeltaOp::kDelete,{}}});
+  CHECK(!store.current_manifest()->tables.count("t"));
+  store.register_table(t);
+  store.ingest_initial_rows("t", {9,9}, {{RowValue::make_int(3)}, {RowValue::make_int(4)}});
+  CHECK(!store.current_manifest()->tables.count("t"));
+}
+
 int main(int argc, char** argv) {
   std::string build_dir = (argc > 1) ? argv[1] : ".";
   test_micro_sliced_groups(build_dir);
@@ -944,6 +992,7 @@ int main(int argc, char** argv) {
   test_pinned_readers();
   test_row_identity();
   test_sql_capture(build_dir);
+  test_segment_deletes();
   test_memory_pool_and_bump_arena();
   test_epoch_based_reclamation();
   test_bitpacking_roundtrip();

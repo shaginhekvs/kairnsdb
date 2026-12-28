@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstring>
+#include <iterator>
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>
@@ -140,6 +141,18 @@ ValueType TableSnapshot::resolve_static_type(size_t col_idx, bool* safe_for_olap
 // ---------------------------------------------------------------------------
 // LtapStore Implementation
 // ---------------------------------------------------------------------------
+void DeleteVector::add_positions(size_t segment, std::vector<size_t>& added) {
+  const auto& previous = positions(segment);
+  std::sort(added.begin(), added.end());
+  auto merged = std::make_shared<Positions>();
+  merged->reserve(previous.size() + added.size());
+  // The live index only hands out a given physical position once.
+  std::merge(previous.begin(), previous.end(), added.begin(), added.end(),
+             std::back_inserter(*merged));
+  lists_[segment] = std::move(merged);
+  count_ += added.size();
+}
+
 LtapStore::LtapStore(size_t memory_limit_bytes) : pool_(memory_limit_bytes) {
   manifest_ = std::make_shared<Manifest>();
   applier_thread_ = std::thread([this]() {
@@ -171,6 +184,7 @@ void LtapStore::register_table(const TableSchema& schema) {
   snap->global_min_i64.assign(schema.columns.size(), INT64_MAX);
   snap->global_max_i64.assign(schema.columns.size(), INT64_MIN);
   next->tables[schema.name] = snap;
+  live_rows_[schema.name].clear();
   manifest_ = next;
   epoch_mgr_.advance_epoch();
 }
@@ -306,6 +320,17 @@ void LtapStore::ingest_initial_rows(const std::string& table_name,
   auto it = next->tables.find(table_name);
   if (it == next->tables.end()) return;
 
+  auto& index = live_rows_.at(table_name);
+  bool valid = rowids.size() == rows.size();
+  for (size_t r = 0; valid && r < rowids.size(); ++r)
+    valid = index.emplace(rowids[r], Location{it->second->segments.size(), r}).second;
+  if (!valid) {
+    // A partial or ambiguous mapping cannot be used for future updates.
+    live_rows_.erase(table_name);
+    next->tables.erase(it);
+    manifest_ = next;
+    return;
+  }
   auto old_snap = it->second;
   auto new_snap = std::make_shared<TableSnapshot>(*old_snap);
   auto seg = build_segment(new_snap->schema, rowids, rows, lsn, /*bitpack_l1=*/true);
@@ -383,7 +408,7 @@ void LtapStore::apply_batch_locked(const CommittedBatch& batch) {
     auto it = next->tables.find(tname);
     if (it == next->tables.end()) continue;
     auto new_snap = std::make_shared<TableSnapshot>(*it->second);
-    auto new_del = std::make_shared<DeleteVector>(*new_snap->deleted_rowids);
+    auto& index = live_rows_.at(tname);
 
     std::vector<int64_t> ins_rowids;
     std::vector<std::vector<RowValue>> ins_rows;
@@ -396,21 +421,42 @@ void LtapStore::apply_batch_locked(const CommittedBatch& batch) {
         removed.insert(d->old_rowid);
       if (d->op != DeltaOp::kDelete) final_images[d->new_rowid] = d;
     }
+    std::unordered_map<size_t, std::vector<size_t>> hidden;
+    bool valid = true;
     for (auto rid : removed) {
-      if (new_snap->total_live_rows) --new_snap->total_live_rows;
-      new_del->mark_deleted(rid, batch.lsn - final_images.count(rid));
+      auto pos = index.find(rid);
+      if (pos == index.end()) {
+        valid = false;
+        break;
+      }
+      hidden[pos->second.segment].push_back(pos->second.row);
+      index.erase(pos);
     }
     for (const RowDelta* d : deltas) {
       if (d->op == DeltaOp::kDelete) continue;
       auto last = final_images.find(d->new_rowid);
       if (last == final_images.end() || last->second != d) continue;
+      if (!index.emplace(d->new_rowid, Location{new_snap->segments.size(), ins_rows.size()}).second) {
+        valid = false;
+        break;
+      }
       ins_rowids.push_back(d->new_rowid);
       ins_rows.push_back(d->new_values);
     }
+    if (!valid) {
+      live_rows_.erase(tname);
+      next->tables.erase(it);
+      continue;
+    }
+    if (!hidden.empty()) {
+      auto updated = std::make_shared<DeleteVector>(*new_snap->deleted_rowids);
+      for (auto& [segment, positions] : hidden) updated->add_positions(segment, positions);
+      new_snap->deleted_rowids = std::move(updated);
+    }
+    new_snap->total_live_rows = index.size();
     if (!ins_rows.empty()) {
       auto seg = build_segment(new_snap->schema, ins_rowids, ins_rows, batch.lsn, /*bitpack_l1=*/false);
       new_snap->segments.push_back(seg);
-      new_snap->total_live_rows += seg->num_rows;
       for (size_t c = 0; c < seg->columns.size(); ++c) {
         new_snap->combined_type_masks[c] |= seg->columns[c]->type_mask;
         if (seg->columns[c]->min_i64 < new_snap->global_min_i64[c])
@@ -419,7 +465,6 @@ void LtapStore::apply_batch_locked(const CommittedBatch& batch) {
           new_snap->global_max_i64[c] = seg->columns[c]->max_i64;
       }
     }
-    new_snap->deleted_rowids = new_del;
     next->tables[tname] = new_snap;
   }
 
@@ -439,18 +484,18 @@ void LtapStore::compact_now(const std::string& table_name) {
     if (!table_name.empty() && tname != table_name) continue;
     if (snap_ptr->segments.size() <= 1 && snap_ptr->deleted_rowids->empty()) continue;
 
-    // Keep only the latest non-deleted version of each rowid (preserving SI)
     std::vector<int64_t> live_rowids;
     std::vector<std::vector<RowValue>> live_rows;
-    std::unordered_set<int64_t> seen;
-
-    for (auto seg_it = snap_ptr->segments.rbegin(); seg_it != snap_ptr->segments.rend(); ++seg_it) {
-      const auto& seg = *seg_it;
+    for (size_t i = snap_ptr->segments.size(); i-- > 0;) {
+      const auto& seg = snap_ptr->segments[i];
+      const auto& hidden = snap_ptr->deleted_rowids->positions(i);
+      size_t cursor = 0;
       for (size_t r = 0; r < seg->num_rows; ++r) {
-        int64_t rid = seg->rowids[r];
-        if (snap_ptr->deleted_rowids->is_deleted_at(rid, seg->max_lsn) || !seen.insert(rid).second)
+        if (cursor < hidden.size() && hidden[cursor] == r) {
+          ++cursor;
           continue;
-        live_rowids.push_back(rid);
+        }
+        live_rowids.push_back(seg->rowids[r]);
         std::vector<RowValue> row(seg->columns.size());
         for (size_t c = 0; c < seg->columns.size(); ++c) {
           const auto& col = seg->columns[c];
@@ -489,6 +534,9 @@ void LtapStore::compact_now(const std::string& table_name) {
         compacted->global_max_i64[c] = l1->columns[c]->max_i64;
       }
     }
+    auto& index = live_rows_.at(tname);
+    for (size_t r = 0; r < live_rowids.size(); ++r)
+      index.at(live_rowids[r]) = Location{0, r};
     next->tables[tname] = compacted;
   }
   auto old_manifest = manifest_;
@@ -503,6 +551,7 @@ void LtapStore::invalidate_all_tables() {
   auto next = std::make_shared<Manifest>();
   next->snapshot_lsn = manifest_->snapshot_lsn;
   next->schema_epoch = manifest_->schema_epoch + 1;
+  live_rows_.clear();
   auto old_manifest = manifest_;
   manifest_ = next;
   epoch_mgr_.advance_epoch();
@@ -536,6 +585,7 @@ struct TableArrowStreamState {
   std::atomic<uint64_t> consumer{0};
   size_t seg_idx = 0;
   size_t row = 0;
+  size_t delete_idx = 0;
   std::string last_err;
 };
 
@@ -634,20 +684,17 @@ static int stream_get_next(ArrowArrayStream* stream, ArrowArray* out) {
   while (!length) {
     if (st->seg_idx == st->snap->segments.size()) return 0;
     seg = st->snap->segments[st->seg_idx];
-    const auto& del = *st->snap->deleted_rowids;
-    if (del.empty()) {
-      length = seg->num_rows;
-      ++st->seg_idx;
-      continue;
+    const auto& hidden = st->snap->deleted_rowids->positions(st->seg_idx);
+    while (st->delete_idx < hidden.size() && hidden[st->delete_idx] == st->row) {
+      ++st->row;
+      ++st->delete_idx;
     }
-    auto hidden = [&](size_t i) { return del.is_deleted_at(seg->rowids[i], seg->max_lsn); };
-    while (st->row < seg->num_rows && hidden(st->row)) ++st->row;
     start = st->row;
-    while (st->row < seg->num_rows && !hidden(st->row)) ++st->row;
+    st->row = st->delete_idx == hidden.size() ? seg->num_rows : hidden[st->delete_idx];
     length = st->row - start;
     if (st->row == seg->num_rows) {
       ++st->seg_idx;
-      st->row = 0;
+      st->row = st->delete_idx = 0;
     }
   }
   const size_t ncols = seg->columns.size();

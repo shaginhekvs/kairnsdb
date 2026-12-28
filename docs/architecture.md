@@ -15,7 +15,7 @@ SQLite's loadable virtual table API (`sqlite3_create_module`) uses `xBestIndex` 
    - Publishes committed batches strictly from `sqlite3_wal_hook` *after* WAL append—preventing aborted transactions from ever becoming visible.
    - Disables automatic checkpointing (`sqlite3_wal_autocheckpoint(db, 0)`) and drives bounded `PASSIVE` checkpoints strictly up to Plane 1's durable LSN.
 2. **Columnar L0/L1 Storage & MVCC**:
-   - **L0 Deltas**: Page-aligned Apache Arrow batches (4 KB on Linux/Windows; optional 16 KB on Apple Silicon for zero-copy Metal UMA) plus watermarked MVCC `DeleteVector`s.
+   - **L0 Deltas**: Page-aligned Apache Arrow batches (4 KB on Linux/Windows; optional 16 KB on Apple Silicon for zero-copy Metal UMA) plus snapshot-specific `DeleteVector`s.
    - **L1 Base Segments**: Compacted on a low-priority background thread (Linux `SCHED_BATCH`/`nice`, Windows `THREAD_PRIORITY_BELOW_NORMAL`, or macOS `QOS_CLASS_UTILITY`) using Frame-of-Reference BitPacking.
 3. **Two-Tier Isolated Allocator**:
    - **Tier 1 (`BumpArena`)**: Per-thread 2 MB slabs with $O(1)$ bulk `reset()` — **5.5×–7.9×** faster than system `malloc`/`free`.
@@ -61,3 +61,13 @@ transactions and stale snapshots use SQLite. Missing hooks, unsupported
 changes or ambiguous partial failures invalidate the analytical copy.
 Re-run `sync_existing_tables()` on an idle connection to rebuild it. Direct
 writes through `raw_db()` and replacing SQLite callbacks bypass this contract.
+
+### Physical deletion positions
+
+The applier resolves each superseded rowid to its current segment and row
+using a private index under the manifest lock. It sorts the positions in each
+affected segment and merges them with its immutable list. A new version of
+that rowid gets a fresh position. Each cursor skips its own snapshot's gaps,
+so an unchanged segment produces a single zero-copy batch. Alternating
+deletions can still produce one batch per surviving row until compaction.
+Compaction remaps live positions and starts with empty deletion lists.
